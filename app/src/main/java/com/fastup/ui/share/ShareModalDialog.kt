@@ -99,13 +99,10 @@ fun ShareModalDialog(
     }
 
     fun handleHellomyphotosAction(openQr: Boolean, favoritesOnly: Boolean = false) {
-        val rawBase = linksState?.hellomyphotosUrl
         val targetUrl = if (favoritesOnly) {
-            linksState?.hellomyphotosFavoritesUrl ?: rawBase?.let {
-                if (it.contains("?")) "$it&favorites=true" else "$it?favorites=true"
-            }
+            linksState?.hellomyphotosFavoritesUrl
         } else {
-            rawBase
+            linksState?.hellomyphotosUrl
         }
 
         if (!targetUrl.isNullOrBlank()) {
@@ -127,18 +124,15 @@ fun ShareModalDialog(
             viewModel.generatePhotoHellomyphotosLink(targetPhoto) { result ->
                 isGeneratingHellomyphotos = false
                 result.onSuccess { url ->
-                    val favUrl = if (url.contains("?")) "$url&favorites=true" else "$url?favorites=true"
                     linksState = linksState?.copy(
-                        hellomyphotosUrl = url,
-                        hellomyphotosFavoritesUrl = favUrl
+                        hellomyphotosUrl = url
                     )
-                    val chosenUrl = if (favoritesOnly) favUrl else url
                     if (openQr) {
-                        qrModalUrl = chosenUrl
-                        qrModalTitle = if (favoritesOnly) "Scan Favorites Link" else "Scan Hellomyphotos Link"
+                        qrModalUrl = url
+                        qrModalTitle = "Scan Hellomyphotos Link"
                     } else {
                         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        clipboard.setPrimaryClip(ClipData.newPlainText("Hellomyphotos Link", chosenUrl))
+                        clipboard.setPrimaryClip(ClipData.newPlainText("Hellomyphotos Link", url))
                         Toast.makeText(context, "Link generated & copied to clipboard!", Toast.LENGTH_SHORT).show()
                     }
                 }.onFailure { err ->
@@ -149,13 +143,12 @@ fun ShareModalDialog(
             viewModel.generateFolderHellomyphotosLink(favoritesOnly = favoritesOnly) { result ->
                 isGeneratingHellomyphotos = false
                 result.onSuccess { url ->
-                    val cleanBase = url.replace(Regex("[?&]favorites=true"), "")
-                    val favUrl = if (cleanBase.contains("?")) "$cleanBase&favorites=true" else "$cleanBase?favorites=true"
-                    linksState = linksState?.copy(
-                        hellomyphotosUrl = cleanBase,
-                        hellomyphotosFavoritesUrl = favUrl
-                    )
-                    val chosenUrl = if (favoritesOnly) favUrl else cleanBase
+                    linksState = if (favoritesOnly) {
+                        linksState?.copy(hellomyphotosFavoritesUrl = url)
+                    } else {
+                        linksState?.copy(hellomyphotosUrl = url)
+                    }
+                    val chosenUrl = url
                     if (openQr) {
                         qrModalUrl = chosenUrl
                         qrModalTitle = if (favoritesOnly) "Scan Favorites Link" else "Scan Hellomyphotos Link"
@@ -307,7 +300,7 @@ fun ShareModalDialog(
                         // ==========================================
                         // LINK 1: HELLOMYPHOTOS WEB GALLERY LINK
                         // ==========================================
-                        val photoBadge = if (targetPhoto?.isFavorite == true) "Single Photo (❤️ Fav)" else "Single Photo"
+                        val photoBadge = "Single Photo"
                         ShareCard(
                             serviceName = if (targetPhoto != null) "Hellomyphotos Photo" else "Hellomyphotos Gallery",
                             serviceIcon = Icons.Default.Public,
@@ -320,24 +313,6 @@ fun ShareModalDialog(
                             onCopy = { handleHellomyphotosAction(openQr = false, favoritesOnly = false) },
                             onShowQr = { handleHellomyphotosAction(openQr = true, favoritesOnly = false) }
                         )
-
-                        // ==========================================
-                        // LINK 1B: HELLOMYPHOTOS FAVORITES-ONLY LINK
-                        // ==========================================
-                        if (targetPhoto == null) {
-                            ShareCard(
-                                serviceName = "Favorites Only Link",
-                                serviceIcon = Icons.Default.Favorite,
-                                accentColor = Color(0xFFEF4444),
-                                badgeText = "❤️ Favorites View",
-                                url = linksState?.hellomyphotosFavoritesUrl,
-                                isLoading = false,
-                                isGenerating = isGeneratingHellomyphotos,
-                                emptyMessage = "Direct link to favorited photos. Tap Copy Link or Show QR to generate.",
-                                onCopy = { handleHellomyphotosAction(openQr = false, favoritesOnly = true) },
-                                onShowQr = { handleHellomyphotosAction(openQr = true, favoritesOnly = true) }
-                            )
-                        }
 
                         // ==========================================
                         // LINK 2: GOOGLE DRIVE LINK

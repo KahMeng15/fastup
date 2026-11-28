@@ -79,6 +79,8 @@ fun DashboardScreen(
     val liveViewerMode by viewModel.liveViewerMode.collectAsState()
     val liveViewBitmap by viewModel.liveViewBitmap.collectAsState()
     val isLiveViewStreaming by viewModel.isLiveViewStreaming.collectAsState()
+    val gdriveSync by viewModel.folderGDriveSync.collectAsState()
+    val gdriveQuota by viewModel.gdriveStorageQuota.collectAsState()
     var showShareDialog by remember { mutableStateOf(false) }
 
     // Real-time Phone Battery Tracking
@@ -443,6 +445,21 @@ fun DashboardScreen(
             else -> Rose500
         }
 
+        val isGDriveActive = gdriveSync?.synced == true && gdriveSync?.sync?.isActive == true
+        val gdriveFreeText = when {
+            !isGDriveActive -> "Not synced"
+            gdriveQuota == null -> "..."
+            gdriveQuota?.freeSpaceBytes == null -> "Unlimited"
+            else -> formatStorageSpace(gdriveQuota!!.freeSpaceBytes!!)
+        }
+        val gdriveFreeColor = when {
+            !isGDriveActive || gdriveQuota == null -> Slate400
+            gdriveQuota?.freeSpaceBytes == null -> Emerald500
+            gdriveQuota!!.freeSpaceBytes!! < 1024L * 1024L * 1024L -> Rose500
+            gdriveQuota!!.freeSpaceBytes!! < 5L * 1024L * 1024L * 1024L -> Amber500
+            else -> Emerald500
+        }
+
         // 1. Heading
         Row(
             modifier = Modifier
@@ -643,7 +660,7 @@ fun DashboardScreen(
             ) {
                 Column(
                     modifier = Modifier
-                        .weight(1.1f)
+                        .weight(1.0f)
                         .padding(end = 8.dp)
                 ) {
                     Text(
@@ -651,7 +668,8 @@ fun DashboardScreen(
                         color = Slate400,
                         fontSize = 9.sp,
                         lineHeight = 11.sp,
-                        fontWeight = FontWeight.SemiBold
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1
                     )
                     Text(
                         text = networkInfoText,
@@ -674,15 +692,16 @@ fun DashboardScreen(
 
                 Column(
                     modifier = Modifier
-                        .weight(0.9f)
-                        .padding(start = 12.dp)
+                        .weight(0.85f)
+                        .padding(horizontal = 8.dp)
                 ) {
                     Text(
                         text = "PHONE BATT",
                         color = Slate400,
                         fontSize = 9.sp,
                         lineHeight = 11.sp,
-                        fontWeight = FontWeight.SemiBold
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1
                     )
                     Text(
                         text = "$phoneBatteryLevel%${if (isPhoneCharging) " ⚡" else ""}",
@@ -691,7 +710,40 @@ fun DashboardScreen(
                         lineHeight = 13.sp,
                         fontWeight = FontWeight.Bold,
                         fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .width(1.dp)
+                        .height(26.dp)
+                        .background(DarkBorder)
+                )
+
+                Column(
+                    modifier = Modifier
+                        .weight(0.95f)
+                        .padding(start = 8.dp)
+                ) {
+                    Text(
+                        text = "GDRIVE FREE",
+                        color = Slate400,
+                        fontSize = 9.sp,
+                        lineHeight = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
                         maxLines = 1
+                    )
+                    Text(
+                        text = gdriveFreeText,
+                        color = gdriveFreeColor,
+                        fontSize = 11.sp,
+                        lineHeight = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -1156,5 +1208,18 @@ fun CameraBadge(cameraState: CameraConnectionState, model: String) {
                 .background(dotColor, CircleShape)
         )
         Text(text = label, color = Slate100, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+    }
+}
+
+private fun formatStorageSpace(bytes: Long): String {
+    val kb = 1024.0
+    val mb = kb * 1024.0
+    val gb = mb * 1024.0
+    val tb = gb * 1024.0
+    return when {
+        bytes >= tb -> String.format(java.util.Locale.US, "%.2f TB", bytes / tb)
+        bytes >= gb -> String.format(java.util.Locale.US, "%.1f GB", bytes / gb)
+        bytes >= mb -> String.format(java.util.Locale.US, "%.0f MB", bytes / mb)
+        else -> String.format(java.util.Locale.US, "%.0f KB", bytes / kb)
     }
 }

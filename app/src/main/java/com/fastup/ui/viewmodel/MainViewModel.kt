@@ -42,6 +42,7 @@ class MainViewModel : ViewModel() {
     val isUploadPaused: StateFlow<Boolean> = uploadManager.isUploadPaused
     val shareSession: StateFlow<ShareSessionInfo?> = uploadManager.shareSession
     val folderGDriveSync: StateFlow<FolderSyncInfo?> = uploadManager.folderGDriveSync
+    val gdriveStorageQuota: StateFlow<GDriveStorageQuota?> = uploadManager.gdriveStorageQuota
     val serverConnectionState: StateFlow<ServerConnectionState> = uploadManager.serverConnectionState
 
     private val _cameraState = MutableStateFlow(CameraConnectionState.DISCONNECTED)
@@ -77,11 +78,31 @@ class MainViewModel : ViewModel() {
     }
 
     fun toggleFavorite(photo: com.fastup.model.PhotoItem): Boolean {
-        return uploadManager.toggleFavorite(photo.id)
+        val newFav = uploadManager.toggleFavorite(photo.id)
+        _burstAlternates.update { list ->
+            list.map { alt ->
+                if (alt.id == photo.serverMediaId || alt.id == photo.id || alt.fileName == photo.fileName) {
+                    alt.copy(isFavorite = newFav)
+                } else {
+                    alt
+                }
+            }
+        }
+        return newFav
     }
 
-    fun toggleFavorite(photoId: String): Boolean {
-        return uploadManager.toggleFavorite(photoId)
+    fun toggleFavorite(photoId: String, explicitFavorite: Boolean? = null): Boolean {
+        val newFav = uploadManager.toggleFavorite(photoId, explicitFavorite)
+        _burstAlternates.update { list ->
+            list.map { alt ->
+                if (alt.id == photoId || alt.fileName == photoId) {
+                    alt.copy(isFavorite = newFav)
+                } else {
+                    alt
+                }
+            }
+        }
+        return newFav
     }
 
     fun syncCuration(onDone: (() -> Unit)? = null) {
@@ -555,8 +576,8 @@ class MainViewModel : ViewModel() {
         uploadManager.retryPhoto(id)
     }
 
-    fun generateShareLink(onResult: (Result<ShareSessionInfo>) -> Unit) {
-        uploadManager.generateShareLink(onResult)
+    fun generateShareLink(favoritesOnly: Boolean = false, onResult: (Result<ShareSessionInfo>) -> Unit) {
+        uploadManager.generateShareLink(favoritesOnly = favoritesOnly, onResult = onResult)
     }
 
     fun refreshGDriveSync(folderPath: String = sessionId) {
@@ -609,7 +630,22 @@ class MainViewModel : ViewModel() {
 
     fun fetchFolderShareLinks(onResult: (DualShareLinks) -> Unit) {
         viewModelScope.launch {
-            val existingShare = uploadManager.shareSession.value?.takeIf { it.sessionId == sessionId }?.shareUrl
+            var existingAllShare = uploadManager.shareSession.value?.takeIf { it.sessionId == sessionId }?.shareUrl
+            var existingFavShare = uploadManager.shareSessionFavorites.value?.takeIf { it.sessionId == sessionId }?.shareUrl
+
+            // If not cached locally in memory, query server staging session to discover any existing active links
+            if (existingAllShare == null || existingFavShare == null) {
+                val (serverAll, serverFav) = uploadManager.apiClient.fetchSessionShares(sessionId)
+                if (existingAllShare == null && serverAll != null) {
+                    existingAllShare = serverAll
+                    uploadManager.setShareSession(ShareSessionInfo(sessionId = sessionId, shareUrl = serverAll), favoritesOnly = false)
+                }
+                if (existingFavShare == null && serverFav != null) {
+                    existingFavShare = serverFav
+                    uploadManager.setShareSession(ShareSessionInfo(sessionId = sessionId, shareUrl = serverFav), favoritesOnly = true)
+                }
+            }
+
             var gdriveLink: String? = null
             var isSynced = false
             var gdriveStatus = "NOT_INITIALIZED"
@@ -627,14 +663,10 @@ class MainViewModel : ViewModel() {
                 }
             }
 
-            val favUrl = existingShare?.let { url ->
-                if (url.contains("?")) "$url&favorites=true" else "$url?favorites=true"
-            }
-
             val result = DualShareLinks(
                 title = "Folder: $sessionId",
-                hellomyphotosUrl = existingShare,
-                hellomyphotosFavoritesUrl = favUrl,
+                hellomyphotosUrl = existingAllShare,
+                hellomyphotosFavoritesUrl = existingFavShare,
                 gdriveUrl = gdriveLink,
                 isGDriveSynced = isSynced,
                 gdriveStatus = gdriveStatus,
@@ -648,18 +680,12 @@ class MainViewModel : ViewModel() {
 
     fun generateFolderHellomyphotosLink(favoritesOnly: Boolean = false, onResult: (Result<String>) -> Unit) {
         viewModelScope.launch {
-            val res = uploadManager.apiClient.createShareLink(sessionId)
+            val res = uploadManager.apiClient.createShareLink(sessionId, onlyFavorites = favoritesOnly)
             res.onSuccess { info ->
-                uploadManager.generateShareLink { /* updates shareSession */ }
+                uploadManager.setShareSession(info, favoritesOnly = favoritesOnly)
             }
             withContext(Dispatchers.Main) {
-                val finalUrlResult = res.map { info ->
-                    val base = info.shareUrl
-                    if (favoritesOnly) {
-                        if (base.contains("?")) "$base&favorites=true" else "$base?favorites=true"
-                    } else base
-                }
-                onResult(finalUrlResult)
+                onResult(res.map { it.shareUrl })
             }
         }
     }

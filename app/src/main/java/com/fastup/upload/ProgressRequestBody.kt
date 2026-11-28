@@ -28,8 +28,10 @@ class ProgressRequestBody(
 
     private inner class CountingSink(delegate: Sink) : ForwardingSink(delegate) {
         private var bytesWritten = 0L
+        private var lastReportedBytes = 0L
         private val totalBytes = contentLength()
         private val startTime = System.currentTimeMillis()
+        private val reportStepBytes = 32L * 1024L
 
         // Randomly decide if this upload stream will be dropped midway
         private val willDropMidway = dropRatePercent > 0 && kotlin.random.Random.nextInt(100) < dropRatePercent
@@ -46,7 +48,10 @@ class ProgressRequestBody(
 
             super.write(source, byteCount)
             bytesWritten += byteCount
-            onProgress(bytesWritten, totalBytes)
+            if (bytesWritten - lastReportedBytes >= reportStepBytes || (totalBytes > 0 && bytesWritten >= totalBytes)) {
+                lastReportedBytes = bytesWritten
+                onProgress(bytesWritten, totalBytes)
+            }
 
             // Dynamic throttling to simulate slow bandwidth
             if (throttleKbps > 0) {

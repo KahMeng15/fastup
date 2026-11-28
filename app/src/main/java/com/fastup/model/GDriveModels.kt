@@ -6,6 +6,14 @@ data class GoogleAccount(
     val label: String? = null
 )
 
+data class GDriveStorageQuota(
+    val limitBytes: Long? = null,
+    val usageBytes: Long = 0L,
+    val freeSpaceBytes: Long? = null,
+    val emailAddress: String? = null,
+    val displayName: String? = null
+)
+
 data class GDriveFolder(
     val id: String,
     val name: String,

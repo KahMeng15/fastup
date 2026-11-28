@@ -49,7 +49,7 @@ fun GalleryScreen(
     val failedCount = remember(photos) { photos.count { it.status == UploadStatus.FAILED } }
     val uncompletedCount = pendingCount + failedCount
 
-    val favoritesCount = photos.count { it.isFavorite }
+    val favoritesCount = remember(photos) { photos.count { it.isFavorite } }
     val displayedPhotos = when (curationMode) {
         "favorites" -> photos.filter { it.isFavorite }
         "curated" -> photos.filter { it.isHero || it.burstGroupId == null }
@@ -168,22 +168,31 @@ fun GalleryScreen(
                         }
                     }
 
-                    // Favorites (Heart / Favorite)
+                    // Favorites Filter
                     Surface(
                         color = if (curationMode == "favorites") Color(0x33EF4444) else Color.Transparent,
                         shape = RoundedCornerShape(16.dp),
                         modifier = Modifier.clickable { viewModel.setCurationViewMode("favorites") }
                     ) {
-                        Box(
+                        Row(
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                            contentAlignment = Alignment.Center
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             Icon(
-                                imageVector = Icons.Default.Favorite,
+                                imageVector = if (curationMode == "favorites" || favoritesCount > 0) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
                                 contentDescription = "Favorites ($favoritesCount)",
                                 tint = if (curationMode == "favorites") Color(0xFFEF4444) else Slate400,
                                 modifier = Modifier.size(16.dp)
                             )
+                            if (favoritesCount > 0) {
+                                Text(
+                                    text = "$favoritesCount",
+                                    color = if (curationMode == "favorites") Color(0xFFEF4444) else Slate400,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
                         }
                     }
                 }
@@ -272,7 +281,7 @@ fun GalleryScreen(
                     )
                     Text(
                         text = when (curationMode) {
-                            "favorites" -> "No favorites across folders"
+                            "favorites" -> "No favorites in this folder"
                             "curated" -> "No curated photos"
                             else -> "No photos captured yet"
                         },
@@ -439,6 +448,7 @@ fun GalleryScreen(
                     items(folderPhotos, key = { it.id }) { photo ->
                         PhotoGridItem(
                             photo = photo,
+                            showBurstBadge = curationMode != "all",
                             onClick = { onPhotoClick(photo.id) },
                             onBurstClick = {
                                 viewModel.openBurstDrawer(photo)
@@ -474,6 +484,7 @@ fun GalleryScreen(
 @Composable
 fun PhotoGridItem(
     photo: PhotoItem,
+    showBurstBadge: Boolean = true,
     onClick: () -> Unit,
     onBurstClick: (() -> Unit)? = null,
     onFavoriteClick: (() -> Unit)? = null
@@ -535,8 +546,8 @@ fun PhotoGridItem(
             )
         }
 
-        // Burst Count Badge with clickable stack icon
-        if (photo.burstCount > 1) {
+        // Burst Count Badge with clickable stack icon (hidden in All Photos view)
+        if (showBurstBadge && photo.burstCount > 1) {
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomStart)

@@ -38,12 +38,22 @@ class ApiClient(
 ) {
 
     companion object {
+        @Volatile
+        private var cachedLocalIp: String? = null
+        @Volatile
+        private var lastIpCheckMs: Long = 0L
+
         /**
-         * Resolves the device's actual Wi-Fi / LAN IP address (e.g. 10.0.0.44).
+         * Resolves the device's actual Wi-Fi / LAN IP address (e.g. 10.0.0.44),
+         * cached for 30s to avoid enumerating network interfaces on every HTTP request.
          */
         fun getLocalIpAddress(): String? {
+            val now = System.currentTimeMillis()
+            if (now - lastIpCheckMs < 30_000L) {
+                return cachedLocalIp
+            }
             try {
-                val interfaces = java.net.NetworkInterface.getNetworkInterfaces() ?: return null
+                val interfaces = java.net.NetworkInterface.getNetworkInterfaces() ?: return cachedLocalIp
                 while (interfaces.hasMoreElements()) {
                     val iface = interfaces.nextElement()
                     if (iface.isLoopback || !iface.isUp) continue
@@ -53,13 +63,16 @@ class ApiClient(
                         if (!addr.isLoopbackAddress && addr is java.net.Inet4Address) {
                             val host = addr.hostAddress ?: ""
                             if (host.isNotBlank() && !host.startsWith("127.")) {
+                                cachedLocalIp = host
+                                lastIpCheckMs = now
                                 return host
                             }
                         }
                     }
                 }
             } catch (_: Exception) {}
-            return null
+            lastIpCheckMs = now
+            return cachedLocalIp
         }
     }
 
@@ -100,8 +113,8 @@ class ApiClient(
             chain.proceed(requestBuilder.build())
         }
         .connectTimeout(5, TimeUnit.SECONDS)
-        .writeTimeout(60, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(180, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
 
@@ -113,14 +126,16 @@ class ApiClient(
         .retryOnConnectionFailure(false)
         .build()
 
-    @Volatile
-    private var activeUploadCall: okhttp3.Call? = null
+    private val activeUploadCalls = java.util.concurrent.ConcurrentHashMap.newKeySet<okhttp3.Call>()
 
     fun cancelCurrentUpload() {
-        try {
-            activeUploadCall?.cancel()
-        } catch (_: Exception) {}
-        activeUploadCall = null
+        val snapshot = activeUploadCalls.toList()
+        activeUploadCalls.clear()
+        for (call in snapshot) {
+            try {
+                call.cancel()
+            } catch (_: Exception) {}
+        }
     }
 
     private fun cleanUrl(endpoint: String): String {
@@ -196,7 +211,7 @@ class ApiClient(
                 .build()
 
             val call = client.newCall(request)
-            activeUploadCall = call
+            activeUploadCalls.add(call)
             AppLogger.i("Upload", "Uploading ${file.name} to session '$validSessionId' (${file.length()} bytes)")
             try {
                 call.execute().use { response ->
@@ -211,7 +226,7 @@ class ApiClient(
                     }
                 }
             } finally {
-                activeUploadCall = null
+                activeUploadCalls.remove(call)
             }
         } catch (e: Exception) {
             AppLogger.e("Upload", "Error uploading photo ${file.name}", e)
@@ -318,7 +333,7 @@ class ApiClient(
      * Create on-demand share link for staging session.
      * POST /api/staging/create-share
      */
-    suspend fun createShareLink(sessionId: String, expiresInHours: Int = 24): Result<ShareSessionInfo> =
+    suspend fun createShareLink(sessionId: String, expiresInHours: Int = 24, onlyFavorites: Boolean = false): Result<ShareSessionInfo> =
         withContext(Dispatchers.IO) {
             try {
                 val cleanSession = sessionId.trim().trimStart('/')
@@ -326,6 +341,8 @@ class ApiClient(
                     put("sessionId", cleanSession)
                     put("session_id", cleanSession)
                     put("expires_in_hours", expiresInHours)
+                    put("onlyFavorites", onlyFavorites)
+                    put("only_favorites", onlyFavorites)
                 }
 
                 val body = json.toString().toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull())
@@ -672,6 +689,59 @@ class ApiClient(
     }
 
     /**
+     * Fetch active share links and details for a staging session.
+     * GET /api/staging/:sessionId
+     */
+    suspend fun fetchSessionShares(sessionId: String): Pair<String?, String?> = withContext(Dispatchers.IO) {
+        try {
+            val cleanSession = sessionId.trim().trimStart('/')
+            val endpoint = cleanUrl("api/staging/$cleanSession")
+            val request = Request.Builder()
+                .url(endpoint)
+                .addHeader("x-api-key", apiKey)
+                .get()
+                .build()
+
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return@withContext Pair(null, null)
+                val bodyStr = response.body?.string() ?: return@withContext Pair(null, null)
+                val obj = JSONObject(bodyStr)
+                val sharesArr = obj.optJSONArray("shares") ?: return@withContext Pair(null, null)
+                var allUrl: String? = null
+                var favUrl: String? = null
+                for (i in 0 until sharesArr.length()) {
+                    val s = sharesArr.getJSONObject(i)
+                    if (s.optBoolean("isActive", true) && s.optBoolean("is_active", true)) {
+                        val url = s.optString("shareUrl").ifBlank { s.optString("share_url") }
+                        if (url.isNotBlank()) {
+                            val isOnlyFav = s.optBoolean("onlyFavorites", false) || s.optBoolean("only_favorites", false)
+                            val formattedUrl = if (url.startsWith("/")) {
+                                "${baseUrl.trimEnd('/')}$url"
+                            } else if (url.contains("localhost") || url.contains("127.0.0.1")) {
+                                val baseUri = try { java.net.URI(baseUrl) } catch (e: Exception) { null }
+                                if (baseUri != null && baseUri.host != null) {
+                                    url.replace("localhost", baseUri.host).replace("127.0.0.1", baseUri.host)
+                                } else url
+                            } else {
+                                url
+                            }
+                            if (isOnlyFav && favUrl == null) {
+                                favUrl = formattedUrl
+                            } else if (!isOnlyFav && allUrl == null) {
+                                allUrl = formattedUrl
+                            }
+                        }
+                    }
+                }
+                Pair(allUrl, favUrl)
+            }
+        } catch (e: Exception) {
+            Log.w("ApiClient", "Error fetching session shares: ${e.message}")
+            Pair(null, null)
+        }
+    }
+
+    /**
      * Fetch burst sequence alternates for a given media ID.
      * GET /api/staging/media/:id/alternates
      */
@@ -900,6 +970,52 @@ class ApiClient(
             }
         } catch (e: Exception) {
             Log.e("ApiClient", "Error listing Google accounts: ${e.message}")
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Fetch storage quota for a connected Google Account.
+     * GET /api/gdrive/accounts/:accountId/quota
+     */
+    suspend fun fetchGDriveAccountQuota(accountId: String): Result<GDriveStorageQuota> = withContext(Dispatchers.IO) {
+        try {
+            val encodedAccount = java.net.URLEncoder.encode(accountId, "UTF-8")
+            val endpoint = cleanUrl("api/gdrive/accounts/$encodedAccount/quota")
+            val request = Request.Builder()
+                .url(endpoint)
+                .addHeader("x-api-key", apiKey)
+                .addHeader("x-photographer-token", apiKey)
+                .addHeader("Authorization", "Bearer $apiKey")
+                .get()
+                .build()
+
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    Result.failure(IOException("Failed to fetch Drive quota: HTTP ${response.code}"))
+                } else {
+                    val bodyStr = response.body?.string() ?: "{}"
+                    val obj = JSONObject(bodyStr)
+                    val q = obj.optJSONObject("quota") ?: return@use Result.failure(IOException("Missing quota payload"))
+                    val limitBytes = if (q.has("limit") && !q.isNull("limit")) q.optLong("limit") else null
+                    val usageBytes = q.optLong("usage", 0L)
+                    val freeSpaceBytes = if (q.has("freeSpace") && !q.isNull("freeSpace")) q.optLong("freeSpace") else null
+                    val user = q.optJSONObject("user")
+                    val email = user?.optString("emailAddress")?.ifBlank { null }
+                    val displayName = user?.optString("displayName")?.ifBlank { null }
+                    Result.success(
+                        GDriveStorageQuota(
+                            limitBytes = limitBytes,
+                            usageBytes = usageBytes,
+                            freeSpaceBytes = freeSpaceBytes,
+                            emailAddress = email,
+                            displayName = displayName
+                        )
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            Log.e("ApiClient", "Error fetching Drive quota: ${e.message}")
             Result.failure(e)
         }
     }

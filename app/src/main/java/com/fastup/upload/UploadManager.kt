@@ -15,13 +15,16 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 
 data class LocalFolderInfo(
@@ -197,8 +200,15 @@ class UploadManager(private val context: Context) {
     private val _shareSession = MutableStateFlow<ShareSessionInfo?>(null)
     val shareSession: StateFlow<ShareSessionInfo?> = _shareSession.asStateFlow()
 
+    private val _shareSessionFavorites = MutableStateFlow<ShareSessionInfo?>(null)
+    val shareSessionFavorites: StateFlow<ShareSessionInfo?> = _shareSessionFavorites.asStateFlow()
+
     private val _folderGDriveSync = MutableStateFlow<com.fastup.model.FolderSyncInfo?>(null)
     val folderGDriveSync: StateFlow<com.fastup.model.FolderSyncInfo?> = _folderGDriveSync.asStateFlow()
+
+    private val _gdriveStorageQuota = MutableStateFlow<com.fastup.model.GDriveStorageQuota?>(null)
+    val gdriveStorageQuota: StateFlow<com.fastup.model.GDriveStorageQuota?> = _gdriveStorageQuota.asStateFlow()
+    private var lastQuotaAccountId: String? = null
 
     private val _serverConnectionState = MutableStateFlow(ServerConnectionState.DISCONNECTED)
     val serverConnectionState: StateFlow<ServerConnectionState> = _serverConnectionState.asStateFlow()
@@ -208,7 +218,9 @@ class UploadManager(private val context: Context) {
 
     // Internal Upload Queue
     private val pendingQueue = ConcurrentLinkedQueue<String>() // photo IDs
-    private val retryAttempts = java.util.concurrent.ConcurrentHashMap<String, Int>()
+    private val activeWorkers = ConcurrentHashMap<String, Long>() // photoId -> current speedBps
+    private val wakeSignal = Channel<Unit>(Channel.CONFLATED)
+    private val retryAttempts = ConcurrentHashMap<String, Int>()
     private var autoRetryJob: Job? = null
     private var heartbeatJob: Job? = null
 
@@ -228,8 +240,39 @@ class UploadManager(private val context: Context) {
             val res = apiClient.fetchFolderGDriveSync(folderPath)
             val info = res.getOrNull()
             _folderGDriveSync.value = info
+            val activeAccountId = if (info?.synced == true && info.sync?.isActive == true) {
+                info.sync.accountId.ifBlank { null }
+            } else {
+                null
+            }
+            if (activeAccountId != null) {
+                refreshGDriveStorageQuota(activeAccountId)
+            } else {
+                lastQuotaAccountId = null
+                _gdriveStorageQuota.value = null
+            }
             withContext(Dispatchers.Main) {
                 onResult?.invoke(info)
+            }
+        }
+    }
+
+    fun refreshGDriveStorageQuota(accountId: String? = _folderGDriveSync.value?.sync?.let { if (it.isActive) it.accountId else null }) {
+        val cleanAccountId = accountId?.trim()?.ifBlank { null } ?: run {
+            lastQuotaAccountId = null
+            _gdriveStorageQuota.value = null
+            return
+        }
+        if (cleanAccountId != lastQuotaAccountId) {
+            lastQuotaAccountId = cleanAccountId
+            _gdriveStorageQuota.value = null
+        }
+        scope.launch {
+            val quotaRes = apiClient.fetchGDriveAccountQuota(cleanAccountId)
+            quotaRes.onSuccess { quota ->
+                if (lastQuotaAccountId == cleanAccountId) {
+                    _gdriveStorageQuota.value = quota
+                }
             }
         }
     }
@@ -626,7 +669,7 @@ class UploadManager(private val context: Context) {
             }
         }
 
-        if (!pendingQueue.contains(photoId)) {
+        if (!activeWorkers.containsKey(photoId) && !pendingQueue.contains(photoId)) {
             pendingQueue.add(photoId)
         }
         triggerNext()
@@ -755,56 +798,72 @@ class UploadManager(private val context: Context) {
     private fun startWorker() {
         workerJob?.cancel()
         workerJob = scope.launch {
-            while (true) {
-                if (_isUploadPaused.value) {
-                    _isUploading.value = false
-                    _currentSpeedBps.value = 0L
-                    kotlinx.coroutines.delay(1000)
-                    continue
-                }
-
-                val nextId = pendingQueue.poll()
-                if (nextId == null) {
-                    _isUploading.value = false
-                    _currentSpeedBps.value = 0L
-                    kotlinx.coroutines.delay(500)
-                    continue
-                }
-
-                if (!canUploadNow()) {
-                    Log.w(TAG, "Cannot upload now (offline or Wi-Fi only restriction: $wifiOnly)")
-                    _serverConnectionState.value = ServerConnectionState.DISCONNECTED
-                    pendingQueue.add(nextId)
-                    _isUploading.value = false
-                    _currentSpeedBps.value = 0L
-                    kotlinx.coroutines.delay(2000)
-                    continue
-                }
-
-                if (_serverConnectionState.value == ServerConnectionState.DISCONNECTED || _serverConnectionState.value == ServerConnectionState.BACKEND_DOWN) {
-                    // Check if server is still offline before starting upload to prevent freezing UI in UPLOADING state
-                    val probe = apiClient.pingServer()
-                    if (probe.isFailure) {
-                        val errMsg = probe.exceptionOrNull()?.message ?: ""
-                        if (errMsg.contains("BACKEND_DOWN") || errMsg.contains("502") || errMsg.contains("503") || errMsg.contains("504")) {
-                            _serverConnectionState.value = ServerConnectionState.BACKEND_DOWN
-                        } else {
-                            _serverConnectionState.value = ServerConnectionState.DISCONNECTED
+            repeat(MAX_CONCURRENT_UPLOADS) {
+                launch {
+                    while (true) {
+                        if (_isUploadPaused.value) {
+                            activeWorkers.clear()
+                            _isUploading.value = false
+                            _currentSpeedBps.value = 0L
+                            kotlinx.coroutines.delay(1000)
+                            continue
                         }
-                        Log.w(TAG, "Worker: Server/Backend is down, delaying upload for photo $nextId")
-                        pendingQueue.add(nextId)
-                        _isUploading.value = false
-                        _currentSpeedBps.value = 0L
-                        kotlinx.coroutines.delay(3000)
-                        continue
-                    } else {
-                        _serverConnectionState.value = ServerConnectionState.CONNECTED
-                        com.fastup.util.IssueAlertNotifier.clearAlert(context, "server_disconnected")
-                        com.fastup.util.IssueAlertNotifier.clearAlert(context, "backend_down")
+
+                        val nextId = pendingQueue.poll()
+                        if (nextId == null) {
+                            if (activeWorkers.isEmpty()) {
+                                _isUploading.value = false
+                                _currentSpeedBps.value = 0L
+                            }
+                            withTimeoutOrNull(2000L) { wakeSignal.receive() }
+                            continue
+                        }
+
+                        // Wake sibling workers if more items are queued
+                        if (pendingQueue.isNotEmpty()) {
+                            wakeSignal.trySend(Unit)
+                        }
+
+                        if (!canUploadNow()) {
+                            Log.w(TAG, "Cannot upload now (offline or Wi-Fi only restriction: $wifiOnly)")
+                            _serverConnectionState.value = ServerConnectionState.DISCONNECTED
+                            pendingQueue.add(nextId)
+                            if (activeWorkers.isEmpty()) {
+                                _isUploading.value = false
+                                _currentSpeedBps.value = 0L
+                            }
+                            kotlinx.coroutines.delay(2000)
+                            continue
+                        }
+
+                        if (_serverConnectionState.value == ServerConnectionState.DISCONNECTED || _serverConnectionState.value == ServerConnectionState.BACKEND_DOWN) {
+                            // Check if server is still offline before starting upload to prevent freezing UI in UPLOADING state
+                            val probe = apiClient.pingServer()
+                            if (probe.isFailure) {
+                                val errMsg = probe.exceptionOrNull()?.message ?: ""
+                                if (errMsg.contains("BACKEND_DOWN") || errMsg.contains("502") || errMsg.contains("503") || errMsg.contains("504")) {
+                                    _serverConnectionState.value = ServerConnectionState.BACKEND_DOWN
+                                } else {
+                                    _serverConnectionState.value = ServerConnectionState.DISCONNECTED
+                                }
+                                Log.w(TAG, "Worker: Server/Backend is down, delaying upload for photo $nextId")
+                                pendingQueue.add(nextId)
+                                if (activeWorkers.isEmpty()) {
+                                    _isUploading.value = false
+                                    _currentSpeedBps.value = 0L
+                                }
+                                kotlinx.coroutines.delay(3000)
+                                continue
+                            } else {
+                                _serverConnectionState.value = ServerConnectionState.CONNECTED
+                                com.fastup.util.IssueAlertNotifier.clearAlert(context, "server_disconnected")
+                                com.fastup.util.IssueAlertNotifier.clearAlert(context, "backend_down")
+                            }
+                        }
+
+                        uploadSingle(nextId)
                     }
                 }
-
-                uploadSingle(nextId)
             }
         }
     }
@@ -845,293 +904,323 @@ class UploadManager(private val context: Context) {
 
     private suspend fun uploadSingle(photoId: String) {
         val photo = _photos.value.find { it.id == photoId } ?: return
+        if (photo.status == UploadStatus.COMPLETED) return
+        if (activeWorkers.putIfAbsent(photoId, 0L) != null) return
         _isUploading.value = true
         AppLogger.i(TAG, "Upload initiate: ${photo.fileName}")
 
-        _photos.update { list ->
-            list.map {
-                if (it.id == photoId) it.copy(status = UploadStatus.UPLOADING, uploadProgress = 0f)
-                else it
-            }
-        }
-
-        var currentPhoto = photo
-        // If JPEG_ONLY format and we have a RAW file without a preview or camera JPEG, extract high-res preview on demand
-        if (uploadFormat == UploadFormat.JPEG_ONLY && currentPhoto.jpegFile == null && currentPhoto.previewFile == null && currentPhoto.isRaw) {
-            val previewDir = File(context.cacheDir, "previews").apply { mkdirs() }
-            val extracted = ArwParser.extractPreview(currentPhoto.localFile, previewDir)
-            if (extracted != null && extracted.exists() && extracted.length() > 0) {
-                currentPhoto = currentPhoto.copy(previewFile = extracted)
-                _photos.update { list ->
-                    list.map { if (it.id == photoId) currentPhoto else it }
-                }
-            }
-        }
-
-        // Determine which files to upload based on uploadFormat
-        val filesToUpload: List<File> = when (uploadFormat) {
-            UploadFormat.RAW_ONLY -> listOfNotNull(currentPhoto.rawFile ?: currentPhoto.localFile)
-            UploadFormat.JPEG_ONLY -> listOfNotNull(currentPhoto.jpegFile ?: currentPhoto.previewFile ?: currentPhoto.displayFile)
-            UploadFormat.RAW_AND_JPEG -> {
-                val list = mutableListOf<File>()
-                // Prioritize lightweight JPEG/Preview first so client sees live photos immediately
-                currentPhoto.jpegFile?.let { list.add(it) }
-                currentPhoto.rawFile?.let { list.add(it) }
-                if (list.isEmpty()) list.add(currentPhoto.localFile)
-                list
-            }
-        }
-
-        val totalBatchBytes = filesToUpload.sumOf { it.length() }.coerceAtLeast(1L)
-        var totalUploadedBytes = 0L
-        var uploadFailed = false
-        var failureReason: String? = null
-        var lastUploadResponseJson: String? = null
-        val maxAttemptsPerFile = 3
-
-        // Calculate target server folder: if file was stored in a subfolder of tether_captures,
-        // use its relative directory structure; otherwise default to currentSessionId.
-        val baseDir = File(context.getExternalFilesDir(null), "tether_captures")
-        val targetSession = try {
-            val parentDir = currentPhoto.localFile.parentFile
-            if (parentDir != null && baseDir.exists() && parentDir.absolutePath.startsWith(baseDir.absolutePath)) {
-                val rel = parentDir.absolutePath.removePrefix(baseDir.absolutePath).trim('/')
-                if (rel.isNotEmpty()) rel else currentSessionId
-            } else {
-                currentSessionId
-            }
-        } catch (_: Exception) {
-            currentSessionId
-        }
-
-        for (fileToUpload in filesToUpload) {
-            var fileSuccess = false
-            var fileAttempt = 0
-            var fileError: String? = null
-
-            while (fileAttempt < maxAttemptsPerFile && !fileSuccess) {
-                if (_isUploadPaused.value) {
-                    Log.i(TAG, "Upload paused by user, halting file transfer")
-                    return
-                }
-
-                fileAttempt++
-                var lastTime = System.currentTimeMillis()
-                var lastBytes = 0L
-
-                val isFav = currentPhoto.isFavorite || favoritePrefs.getBoolean(photoId, false)
-                val result = apiClient.uploadPhoto(
-                    file = fileToUpload,
-                    sessionId = targetSession,
-                    onProgress = { bytesWritten, _ ->
-                        val now = System.currentTimeMillis()
-                        val dt = (now - lastTime).coerceAtLeast(1)
-                        val dBytes = bytesWritten - lastBytes
-
-                        if (dt >= 400 || (totalUploadedBytes + bytesWritten) >= totalBatchBytes) {
-                            val speedBps = (dBytes * 1000) / dt
-                            lastTime = now
-                            lastBytes = bytesWritten
-
-                            _currentSpeedBps.value = speedBps
-                            val overallProgress = ((totalUploadedBytes + bytesWritten).toFloat() / totalBatchBytes).coerceIn(0f, 1f)
-
-                            _photos.update { list ->
-                                list.map {
-                                    if (it.id == photoId) it.copy(
-                                        uploadProgress = overallProgress,
-                                        uploadSpeedBps = speedBps,
-                                        errorMessage = if (fileAttempt > 1) "Retrying ($fileAttempt/$maxAttemptsPerFile)..." else null
-                                    )
-                                    else it
-                                }
-                            }
-                        }
-                    },
-                    isFavorite = isFav
-                )
-
-                if (result.isSuccess) {
-                    fileSuccess = true
-                    totalUploadedBytes += fileToUpload.length()
-                    lastUploadResponseJson = result.getOrNull()
-                } else {
-                    fileError = result.exceptionOrNull()?.message ?: "Upload failed"
-                    Log.w(TAG, "Upload attempt $fileAttempt failed for ${fileToUpload.name}: $fileError")
-
-                    // Check if permanent error (e.g. 401 Unauthorized, 403 Forbidden / Scope disallowed)
-                    val isPermanent = fileError.contains("401") || fileError.contains("403") ||
-                            fileError.contains("Forbidden", ignoreCase = true) ||
-                            fileError.contains("Unauthorized", ignoreCase = true) ||
-                            fileError.contains("Outside allowed scope", ignoreCase = true) ||
-                            fileError.contains("session is disabled", ignoreCase = true)
-
-                    if (isPermanent) {
-                        Log.e(TAG, "Permanent upload failure, aborting retries: $fileError")
-                        break
-                    }
-
-                    // Check if network / host unreachable (e.g. containers stopped or connection refused / timed out)
-                    val isConnectionDown = fileError.contains("Failed to connect", ignoreCase = true) ||
-                            fileError.contains("Connection refused", ignoreCase = true) ||
-                            fileError.contains("SocketTimeoutException", ignoreCase = true) ||
-                            fileError.contains("ConnectException", ignoreCase = true) ||
-                            fileError.contains("timeout", ignoreCase = true)
-
-                    if (isConnectionDown) {
-                        Log.w(TAG, "Server connection down during upload, short-circuiting file retries: $fileError")
-                        _serverConnectionState.value = ServerConnectionState.DISCONNECTED
-                        break
-                    }
-
-                    if (fileAttempt < maxAttemptsPerFile) {
-                        val backoffMs = (1000L * (1 shl (fileAttempt - 1))) + kotlin.random.Random.nextLong(200, 600)
-                        Log.i(TAG, "Transient upload failure, retrying in ${backoffMs}ms (attempt ${fileAttempt + 1}/$maxAttemptsPerFile)...")
-                        _photos.update { list ->
-                            list.map {
-                                if (it.id == photoId) it.copy(
-                                    errorMessage = "Retrying in ${(backoffMs + 500) / 1000}s (attempt ${fileAttempt + 1}/$maxAttemptsPerFile)..."
-                                )
-                                else it
-                            }
-                        }
-                        kotlinx.coroutines.delay(backoffMs)
-                    }
-                }
-            }
-
-            if (!fileSuccess) {
-                uploadFailed = true
-                failureReason = fileError ?: "Upload failed after $fileAttempt attempts"
-                break
-            }
-        }
-
-        if (uploadFailed) {
-            _serverConnectionState.value = ServerConnectionState.ERROR
-            val attemptsSoFar = (retryAttempts[photoId] ?: 0) + 1
-            retryAttempts[photoId] = attemptsSoFar
-
-            com.fastup.util.IssueAlertNotifier.notifyIssue(
-                context = context,
-                issueKey = "photo_upload_failed_$photoId",
-                title = "Upload Failed: ${currentPhoto.fileName}",
-                message = failureReason ?: "Upload failed after retries. Check server connectivity.",
-                isError = true
-            )
-
-            // Check if permanent error (auth / scope)
-            val isPermanent = failureReason?.let {
-                it.contains("401") || it.contains("403") ||
-                it.contains("Forbidden", ignoreCase = true) ||
-                it.contains("Unauthorized", ignoreCase = true) ||
-                it.contains("Outside allowed scope", ignoreCase = true) ||
-                it.contains("session is disabled", ignoreCase = true)
-            } ?: false
-
-            if (isPermanent) {
-                Log.e(TAG, "Permanent upload failure for ${currentPhoto.fileName}: $failureReason")
-                AppLogger.e(TAG, "Permanent upload failure for ${currentPhoto.fileName}: $failureReason")
-                _photos.update { list ->
-                    list.map {
-                        if (it.id == photoId) it.copy(
-                            status = UploadStatus.FAILED,
-                            errorMessage = failureReason ?: "Permanent upload error",
-                            uploadSpeedBps = 0L
-                        )
-                        else it
-                    }
-                }
-            } else {
-                // Smart auto-recovery: do NOT give up! Mark as PENDING with backoff so the pipeline
-                // can continue uploading other images and automatically retry this one.
-                val backoffSeconds = minOf(300L, 5L * (1L shl minOf(attemptsSoFar - 1, 5))) // 5s, 10s, 20s, 40s, 80s, 160s, max 300s
-                Log.w(TAG, "Transient upload failure for ${currentPhoto.fileName} (cycle $attemptsSoFar). Auto-recovering in ${backoffSeconds}s: $failureReason")
-                AppLogger.w(TAG, "Upload failed (transient) for ${currentPhoto.fileName} (attempt #$attemptsSoFar). Retrying in ${backoffSeconds}s: $failureReason")
-
-                _photos.update { list ->
-                    list.map {
-                        if (it.id == photoId) it.copy(
-                            status = UploadStatus.PENDING,
-                            errorMessage = "Will retry in ${backoffSeconds}s (fail #${attemptsSoFar})",
-                            uploadSpeedBps = 0L
-                        )
-                        else it
-                    }
-                }
-
-                // Schedule re-enqueue after backoff delay
-                scope.launch {
-                    kotlinx.coroutines.delay(backoffSeconds * 1000L)
-                    if (!_isUploadPaused.value) {
-                        val current = _photos.value.find { it.id == photoId }
-                        if (current != null && current.status != UploadStatus.COMPLETED) {
-                            Log.i(TAG, "Auto-requeuing delayed photo ${current.fileName} (cycle $attemptsSoFar)")
-                            if (!pendingQueue.contains(photoId)) {
-                                pendingQueue.add(photoId)
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            // Upload successful: reset failure count for this photo
-            retryAttempts.remove(photoId)
-            _serverConnectionState.value = ServerConnectionState.CONNECTED
-            Log.i(TAG, "Successfully uploaded ${currentPhoto.fileName} (${filesToUpload.size} file(s))")
-            AppLogger.i(TAG, "Upload complete: ${currentPhoto.fileName} (${filesToUpload.size} file(s))")
-
-            // SMART RESILIENCE: If other photos had previously failed/delayed, proof that this upload
-            // succeeded means the network connection is functional again!
-            // Automatically wake up and re-enqueue any pending photos with backoff messages.
-            scheduleAutoRetryPending()
-
-            val editor = uploadedPrefs.edit()
-            editor.putBoolean(photoId, true)
-            filesToUpload.forEach { f ->
-                editor.putBoolean(f.name, true)
-                editor.putBoolean(f.nameWithoutExtension, true)
-            }
-            editor.apply()
-
-            var uploadedMediaId: String? = null
-            try {
-                if (!lastUploadResponseJson.isNullOrBlank()) {
-                    val jObj = org.json.JSONObject(lastUploadResponseJson)
-                    val fArr = jObj.optJSONArray("files")
-                    if (fArr != null && fArr.length() > 0) {
-                        uploadedMediaId = fArr.getJSONObject(0).optString("id").ifBlank { null }
-                    }
-                }
-            } catch (_: Exception) {}
-
+        try {
             _photos.update { list ->
                 list.map {
-                    if (it.id == photoId) it.copy(
-                        status = UploadStatus.COMPLETED,
-                        uploadProgress = 1f,
-                        uploadSpeedBps = 0L,
-                        errorMessage = null,
-                        serverMediaId = uploadedMediaId ?: it.serverMediaId
-                    )
+                    if (it.id == photoId) it.copy(status = UploadStatus.UPLOADING, uploadProgress = 0f)
                     else it
                 }
             }
 
-            val isFavNow = currentPhoto.isFavorite || favoritePrefs.getBoolean(photoId, false)
-            if (isFavNow && uploadedMediaId != null) {
-                scope.launch {
-                    apiClient.toggleFavorite(uploadedMediaId, true)
+            var currentPhoto = photo
+            // If JPEG_ONLY format and we have a RAW file without a preview or camera JPEG, extract high-res preview on demand
+            if (uploadFormat == UploadFormat.JPEG_ONLY && currentPhoto.jpegFile == null && currentPhoto.previewFile == null && currentPhoto.isRaw) {
+                val previewDir = File(context.cacheDir, "previews").apply { mkdirs() }
+                val extracted = ArwParser.extractPreview(currentPhoto.localFile, previewDir)
+                if (extracted != null && extracted.exists() && extracted.length() > 0) {
+                    currentPhoto = currentPhoto.copy(previewFile = extracted)
+                    _photos.update { list ->
+                        list.map { if (it.id == photoId) currentPhoto else it }
+                    }
                 }
             }
 
-            // Debounce server curation metadata sync so rapid back-to-back uploads don't spam the network
-            debounceSyncJob?.cancel()
-            debounceSyncJob = scope.launch {
-                kotlinx.coroutines.delay(4000)
-                syncUploadedFilesWithServer()
-                checkFolderGDriveSync()
+            // Determine which files to upload based on uploadFormat.
+            // In JPEG_ONLY mode, never fall back to uploading a .ARW RAW file if no JPEG/preview exists.
+            val filesToUpload: List<File> = when (uploadFormat) {
+                UploadFormat.RAW_ONLY -> listOfNotNull(currentPhoto.rawFile ?: currentPhoto.localFile)
+                UploadFormat.JPEG_ONLY -> {
+                    val jpegCandidate = currentPhoto.jpegFile
+                        ?: currentPhoto.previewFile
+                        ?: currentPhoto.localFile.takeIf { !it.name.endsWith(".arw", ignoreCase = true) }
+                    listOfNotNull(jpegCandidate)
+                }
+                UploadFormat.RAW_AND_JPEG -> {
+                    val list = mutableListOf<File>()
+                    // Prioritize lightweight JPEG/Preview first so client sees live photos immediately
+                    currentPhoto.jpegFile?.let { list.add(it) }
+                    currentPhoto.rawFile?.let { list.add(it) }
+                    if (list.isEmpty()) list.add(currentPhoto.localFile)
+                    list
+                }
             }
+
+            if (filesToUpload.isEmpty()) {
+                Log.w(TAG, "Skipping upload for ${currentPhoto.fileName}: no eligible file for format $uploadFormat")
+                _photos.update { list ->
+                    list.map {
+                        if (it.id == photoId) it.copy(
+                            status = UploadStatus.FAILED,
+                            uploadSpeedBps = 0L,
+                            errorMessage = "No JPEG available for JPEG_ONLY mode"
+                        ) else it
+                    }
+                }
+                return
+            }
+
+            val totalBatchBytes = filesToUpload.sumOf { it.length() }.coerceAtLeast(1L)
+            var totalUploadedBytes = 0L
+            var uploadFailed = false
+            var failureReason: String? = null
+            var lastUploadResponseJson: String? = null
+            val maxAttemptsPerFile = 3
+
+            // Calculate target server folder: if file was stored in a subfolder of tether_captures,
+            // use its relative directory structure; otherwise default to currentSessionId.
+            val baseDir = File(context.getExternalFilesDir(null), "tether_captures")
+            val targetSession = try {
+                val parentDir = currentPhoto.localFile.parentFile
+                if (parentDir != null && baseDir.exists() && parentDir.absolutePath.startsWith(baseDir.absolutePath)) {
+                    val rel = parentDir.absolutePath.removePrefix(baseDir.absolutePath).trim('/')
+                    if (rel.isNotEmpty()) rel else currentSessionId
+                } else {
+                    currentSessionId
+                }
+            } catch (_: Exception) {
+                currentSessionId
+            }
+
+            for (fileToUpload in filesToUpload) {
+                var fileSuccess = false
+                var fileAttempt = 0
+                var fileError: String? = null
+
+                while (fileAttempt < maxAttemptsPerFile && !fileSuccess) {
+                    if (_isUploadPaused.value) {
+                        Log.i(TAG, "Upload paused by user, halting file transfer")
+                        return
+                    }
+
+                    fileAttempt++
+                    var lastTime = System.currentTimeMillis()
+                    var lastBytes = 0L
+
+                    val isFav = currentPhoto.isFavorite || favoritePrefs.getBoolean(photoId, false)
+                    val result = apiClient.uploadPhoto(
+                        file = fileToUpload,
+                        sessionId = targetSession,
+                        onProgress = { bytesWritten, _ ->
+                            val now = System.currentTimeMillis()
+                            val dt = (now - lastTime).coerceAtLeast(1)
+                            val dBytes = bytesWritten - lastBytes
+
+                            if (dt >= 400 || (totalUploadedBytes + bytesWritten) >= totalBatchBytes) {
+                                val speedBps = (dBytes * 1000) / dt
+                                lastTime = now
+                                lastBytes = bytesWritten
+
+                                activeWorkers[photoId] = speedBps
+                                _currentSpeedBps.value = activeWorkers.values.sum()
+                                val overallProgress = ((totalUploadedBytes + bytesWritten).toFloat() / totalBatchBytes).coerceIn(0f, 1f)
+
+                                _photos.update { list ->
+                                    list.map {
+                                        if (it.id == photoId) it.copy(
+                                            uploadProgress = overallProgress,
+                                            uploadSpeedBps = speedBps,
+                                            errorMessage = if (fileAttempt > 1) "Retrying ($fileAttempt/$maxAttemptsPerFile)..." else null
+                                        )
+                                        else it
+                                    }
+                                }
+                            }
+                        },
+                        isFavorite = isFav
+                    )
+
+                    if (result.isSuccess) {
+                        fileSuccess = true
+                        totalUploadedBytes += fileToUpload.length()
+                        lastUploadResponseJson = result.getOrNull()
+                    } else {
+                        fileError = result.exceptionOrNull()?.message ?: "Upload failed"
+                        Log.w(TAG, "Upload attempt $fileAttempt failed for ${fileToUpload.name}: $fileError")
+
+                        // Check if permanent error (e.g. 401 Unauthorized, 403 Forbidden / Scope disallowed)
+                        val isPermanent = fileError.contains("401") || fileError.contains("403") ||
+                                fileError.contains("Forbidden", ignoreCase = true) ||
+                                fileError.contains("Unauthorized", ignoreCase = true) ||
+                                fileError.contains("Outside allowed scope", ignoreCase = true) ||
+                                fileError.contains("session is disabled", ignoreCase = true)
+
+                        if (isPermanent) {
+                            Log.e(TAG, "Permanent upload failure, aborting retries: $fileError")
+                            break
+                        }
+
+                        // Check if network / host unreachable (e.g. containers stopped or connection refused / timed out)
+                        val isConnectionDown = fileError.contains("Failed to connect", ignoreCase = true) ||
+                                fileError.contains("Connection refused", ignoreCase = true) ||
+                                fileError.contains("SocketTimeoutException", ignoreCase = true) ||
+                                fileError.contains("ConnectException", ignoreCase = true) ||
+                                fileError.contains("timeout", ignoreCase = true)
+
+                        if (isConnectionDown) {
+                            Log.w(TAG, "Server connection down during upload, short-circuiting file retries: $fileError")
+                            _serverConnectionState.value = ServerConnectionState.DISCONNECTED
+                            break
+                        }
+
+                        if (fileAttempt < maxAttemptsPerFile) {
+                            val backoffMs = (1000L * (1 shl (fileAttempt - 1))) + kotlin.random.Random.nextLong(200, 600)
+                            Log.i(TAG, "Transient upload failure, retrying in ${backoffMs}ms (attempt ${fileAttempt + 1}/$maxAttemptsPerFile)...")
+                            _photos.update { list ->
+                                list.map {
+                                    if (it.id == photoId) it.copy(
+                                        errorMessage = "Retrying in ${(backoffMs + 500) / 1000}s (attempt ${fileAttempt + 1}/$maxAttemptsPerFile)..."
+                                    )
+                                    else it
+                                }
+                            }
+                            kotlinx.coroutines.delay(backoffMs)
+                        }
+                    }
+                }
+
+                if (!fileSuccess) {
+                    uploadFailed = true
+                    failureReason = fileError ?: "Upload failed after $fileAttempt attempts"
+                    break
+                }
+            }
+
+            if (uploadFailed) {
+                _serverConnectionState.value = ServerConnectionState.ERROR
+                val attemptsSoFar = (retryAttempts[photoId] ?: 0) + 1
+                retryAttempts[photoId] = attemptsSoFar
+
+                com.fastup.util.IssueAlertNotifier.notifyIssue(
+                    context = context,
+                    issueKey = "photo_upload_failed_$photoId",
+                    title = "Upload Failed: ${currentPhoto.fileName}",
+                    message = failureReason ?: "Upload failed after retries. Check server connectivity.",
+                    isError = true
+                )
+
+                // Check if permanent error (auth / scope)
+                val isPermanent = failureReason?.let {
+                    it.contains("401") || it.contains("403") ||
+                    it.contains("Forbidden", ignoreCase = true) ||
+                    it.contains("Unauthorized", ignoreCase = true) ||
+                    it.contains("Outside allowed scope", ignoreCase = true) ||
+                    it.contains("session is disabled", ignoreCase = true)
+                } ?: false
+
+                if (isPermanent) {
+                    Log.e(TAG, "Permanent upload failure for ${currentPhoto.fileName}: $failureReason")
+                    AppLogger.e(TAG, "Permanent upload failure for ${currentPhoto.fileName}: $failureReason")
+                    _photos.update { list ->
+                        list.map {
+                            if (it.id == photoId) it.copy(
+                                status = UploadStatus.FAILED,
+                                errorMessage = failureReason ?: "Permanent upload error",
+                                uploadSpeedBps = 0L
+                            )
+                            else it
+                        }
+                    }
+                } else {
+                    // Smart auto-recovery: do NOT give up! Mark as PENDING with backoff so the pipeline
+                    // can continue uploading other images and automatically retry this one.
+                    val backoffSeconds = minOf(300L, 5L * (1L shl minOf(attemptsSoFar - 1, 5))) // 5s, 10s, 20s, 40s, 80s, 160s, max 300s
+                    Log.w(TAG, "Transient upload failure for ${currentPhoto.fileName} (cycle $attemptsSoFar). Auto-recovering in ${backoffSeconds}s: $failureReason")
+                    AppLogger.w(TAG, "Upload failed (transient) for ${currentPhoto.fileName} (attempt #$attemptsSoFar). Retrying in ${backoffSeconds}s: $failureReason")
+
+                    _photos.update { list ->
+                        list.map {
+                            if (it.id == photoId) it.copy(
+                                status = UploadStatus.PENDING,
+                                errorMessage = "Will retry in ${backoffSeconds}s (fail #${attemptsSoFar})",
+                                uploadSpeedBps = 0L
+                            )
+                            else it
+                        }
+                    }
+
+                    // Schedule re-enqueue after backoff delay
+                    scope.launch {
+                        kotlinx.coroutines.delay(backoffSeconds * 1000L)
+                        if (!_isUploadPaused.value) {
+                            val current = _photos.value.find { it.id == photoId }
+                            if (current != null && current.status != UploadStatus.COMPLETED) {
+                                Log.i(TAG, "Auto-requeuing delayed photo ${current.fileName} (cycle $attemptsSoFar)")
+                                if (!activeWorkers.containsKey(photoId) && !pendingQueue.contains(photoId)) {
+                                    pendingQueue.add(photoId)
+                                    triggerNext()
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Upload successful: reset failure count for this photo
+                retryAttempts.remove(photoId)
+                _serverConnectionState.value = ServerConnectionState.CONNECTED
+                Log.i(TAG, "Successfully uploaded ${currentPhoto.fileName} (${filesToUpload.size} file(s))")
+                AppLogger.i(TAG, "Upload complete: ${currentPhoto.fileName} (${filesToUpload.size} file(s))")
+
+                // SMART RESILIENCE: If other photos had previously failed/delayed, proof that this upload
+                // succeeded means the network connection is functional again!
+                // Automatically wake up and re-enqueue any pending photos with backoff messages.
+                scheduleAutoRetryPending()
+
+                val editor = uploadedPrefs.edit()
+                editor.putBoolean(photoId, true)
+                filesToUpload.forEach { f ->
+                    editor.putBoolean(f.name, true)
+                    editor.putBoolean(f.nameWithoutExtension, true)
+                }
+                editor.apply()
+
+                var uploadedMediaId: String? = null
+                try {
+                    if (!lastUploadResponseJson.isNullOrBlank()) {
+                        val jObj = org.json.JSONObject(lastUploadResponseJson)
+                        val fArr = jObj.optJSONArray("files")
+                        if (fArr != null && fArr.length() > 0) {
+                            uploadedMediaId = fArr.getJSONObject(0).optString("id").ifBlank { null }
+                        }
+                    }
+                } catch (_: Exception) {}
+
+                _photos.update { list ->
+                    list.map {
+                        if (it.id == photoId) it.copy(
+                            status = UploadStatus.COMPLETED,
+                            uploadProgress = 1f,
+                            uploadSpeedBps = 0L,
+                            errorMessage = null,
+                            serverMediaId = uploadedMediaId ?: it.serverMediaId
+                        )
+                        else it
+                    }
+                }
+
+                val isFavNow = currentPhoto.isFavorite || favoritePrefs.getBoolean(photoId, false)
+                if (isFavNow && uploadedMediaId != null) {
+                    scope.launch {
+                        apiClient.toggleFavorite(uploadedMediaId, true)
+                    }
+                }
+
+                // Debounce server curation metadata & GDrive quota sync so rapid back-to-back uploads don't spam the network
+                debounceSyncJob?.cancel()
+                debounceSyncJob = scope.launch {
+                    kotlinx.coroutines.delay(4000)
+                    syncUploadedFilesWithServer()
+                    checkFolderGDriveSync()
+                }
+            }
+        } finally {
+            activeWorkers.remove(photoId)
+            _currentSpeedBps.value = activeWorkers.values.sum()
+            _isUploading.value = activeWorkers.isNotEmpty()
         }
     }
 
@@ -1275,14 +1364,18 @@ class UploadManager(private val context: Context) {
     }
 
     fun triggerNext() {
-        // Worker polls automatically
+        wakeSignal.trySend(Unit)
     }
 
-    fun generateShareLink(onResult: (Result<ShareSessionInfo>) -> Unit) {
+    fun generateShareLink(favoritesOnly: Boolean = false, onResult: (Result<ShareSessionInfo>) -> Unit) {
         scope.launch {
-            val res = apiClient.createShareLink(currentSessionId)
+            val res = apiClient.createShareLink(currentSessionId, onlyFavorites = favoritesOnly)
             res.onSuccess { info ->
-                _shareSession.value = info
+                if (favoritesOnly) {
+                    _shareSessionFavorites.value = info
+                } else {
+                    _shareSession.value = info
+                }
             }
             withContext(Dispatchers.Main) {
                 onResult(res)
@@ -1290,8 +1383,17 @@ class UploadManager(private val context: Context) {
         }
     }
 
+    fun setShareSession(info: ShareSessionInfo?, favoritesOnly: Boolean = false) {
+        if (favoritesOnly) {
+            _shareSessionFavorites.value = info
+        } else {
+            _shareSession.value = info
+        }
+    }
+
     fun clearShareSession() {
         _shareSession.value = null
+        _shareSessionFavorites.value = null
     }
 
     fun applyClaimedOtp(result: ClaimOtpResult) {
@@ -1335,12 +1437,14 @@ class UploadManager(private val context: Context) {
      * Toggles or sets favorite status for a photo locally and syncs to hellomyphotos server.
      */
     fun toggleFavorite(photoId: String, explicitFavorite: Boolean? = null): Boolean {
-        var newFav = false
+        var newFav = explicitFavorite ?: false
         var targetServerMediaId: String? = null
+        var matchedLocal = false
 
         _photos.update { list ->
             list.map { photo ->
-                if (photo.id == photoId || photo.fileName == photoId) {
+                if (photo.id == photoId || photo.fileName == photoId || photo.serverMediaId == photoId) {
+                    matchedLocal = true
                     newFav = explicitFavorite ?: !photo.isFavorite
                     targetServerMediaId = photo.serverMediaId
                     val base = photo.fileName.substringBeforeLast(".")
@@ -1358,9 +1462,10 @@ class UploadManager(private val context: Context) {
             }
         }
 
-        if (targetServerMediaId != null) {
+        val serverIdToSync = targetServerMediaId ?: if (!matchedLocal && explicitFavorite != null) photoId else null
+        if (serverIdToSync != null) {
             scope.launch {
-                apiClient.toggleFavorite(targetServerMediaId!!, newFav)
+                apiClient.toggleFavorite(serverIdToSync, newFav)
             }
         }
         return newFav
@@ -1368,6 +1473,7 @@ class UploadManager(private val context: Context) {
 
     companion object {
         private const val TAG = "UploadManager"
+        private const val MAX_CONCURRENT_UPLOADS = 3
         private const val PREF_SERVER_URL = "pref_server_url"
         private const val PREF_API_KEY = "pref_api_key"
         private const val PREF_CURRENT_FOLDER = "pref_current_folder"
