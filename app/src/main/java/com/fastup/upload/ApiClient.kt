@@ -333,22 +333,43 @@ class ApiClient(
      * Create on-demand share link for staging session.
      * POST /api/staging/create-share
      */
-    suspend fun createShareLink(sessionId: String, expiresInHours: Int = 24, onlyFavorites: Boolean = false): Result<ShareSessionInfo> =
+    suspend fun createShareLink(
+        sessionId: String,
+        expiresInHours: Int = 24,
+        onlyFavorites: Boolean = false,
+        forceNew: Boolean = false,
+        photographerName: String? = null
+    ): Result<ShareSessionInfo> =
         withContext(Dispatchers.IO) {
             try {
                 val cleanSession = sessionId.trim().trimStart('/')
+                val cleanPhotog = photographerName?.trim()?.takeIf { it.isNotBlank() }
+                val shareLabel = if (cleanPhotog != null) {
+                    "Created by $cleanPhotog (FastUp)"
+                } else {
+                    "Created by FastUp"
+                }
                 val json = JSONObject().apply {
                     put("sessionId", cleanSession)
                     put("session_id", cleanSession)
                     put("expires_in_hours", expiresInHours)
                     put("onlyFavorites", onlyFavorites)
                     put("only_favorites", onlyFavorites)
+                    put("forceNew", forceNew)
+                    put("force_new", forceNew)
+                    put("source", "fastup")
+                    put("label", shareLabel)
+                    if (cleanPhotog != null) {
+                        put("photographerName", cleanPhotog)
+                    }
                 }
 
                 val body = json.toString().toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull())
                 val request = Request.Builder()
                     .url(cleanUrl("api/staging/create-share"))
                     .addHeader("x-api-key", apiKey)
+                    .addHeader("x-photographer-token", apiKey)
+                    .addHeader("Authorization", "Bearer $apiKey")
                     .post(body)
                     .build()
 
@@ -711,6 +732,8 @@ class ApiClient(
                 var favUrl: String? = null
                 for (i in 0 until sharesArr.length()) {
                     val s = sharesArr.getJSONObject(i)
+                    val mediaIdVal = s.optString("mediaId").ifBlank { s.optString("media_id") }
+                    if (mediaIdVal.isNotBlank() && mediaIdVal != "null") continue
                     if (s.optBoolean("isActive", true) && s.optBoolean("is_active", true)) {
                         val url = s.optString("shareUrl").ifBlank { s.optString("share_url") }
                         if (url.isNotBlank()) {
@@ -1165,14 +1188,29 @@ class ApiClient(
     suspend fun createMediaShareLink(
         sessionId: String,
         mediaId: String,
-        expiresInHours: Int = 168
+        expiresInHours: Int = 168,
+        forceNew: Boolean = false,
+        photographerName: String? = null
     ): Result<ShareSessionInfo> = withContext(Dispatchers.IO) {
         try {
+            val cleanPhotog = photographerName?.trim()?.takeIf { it.isNotBlank() }
+            val shareLabel = if (cleanPhotog != null) {
+                "Created by $cleanPhotog (FastUp)"
+            } else {
+                "Created by FastUp"
+            }
             val json = JSONObject().apply {
                 put("sessionId", sessionId.trim().trimStart('/'))
                 put("session_id", sessionId.trim().trimStart('/'))
                 put("mediaId", mediaId)
                 put("expires_in_hours", expiresInHours)
+                put("forceNew", forceNew)
+                put("force_new", forceNew)
+                put("source", "fastup")
+                put("label", shareLabel)
+                if (cleanPhotog != null) {
+                    put("photographerName", cleanPhotog)
+                }
             }
 
             val body = json.toString().toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull())

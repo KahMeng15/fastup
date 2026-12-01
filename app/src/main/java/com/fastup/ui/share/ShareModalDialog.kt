@@ -54,13 +54,16 @@ import com.fastup.util.QrCodeUtil
 fun ShareModalDialog(
     title: String,
     targetPhoto: PhotoItem? = null,
+    targetFolder: String? = null,
     viewModel: MainViewModel,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
+    val effectiveFolder = targetFolder?.takeIf { it.isNotBlank() } ?: viewModel.sessionId
     var linksState by remember { mutableStateOf<DualShareLinks?>(null) }
     var isLoading by remember { mutableStateOf(true) }
     var isGeneratingHellomyphotos by remember { mutableStateOf(false) }
+    var createNewLinkToggle by remember { mutableStateOf(false) }
 
     // QR Code viewer state
     var qrModalUrl by remember { mutableStateOf<String?>(null) }
@@ -87,14 +90,14 @@ fun ShareModalDialog(
                 isLoading = false
             }
         } else {
-            viewModel.fetchFolderShareLinks { links ->
+            viewModel.fetchFolderShareLinks(targetSessionId = effectiveFolder) { links ->
                 linksState = links
                 isLoading = false
             }
         }
     }
 
-    LaunchedEffect(targetPhoto?.id, viewModel.sessionId) {
+    LaunchedEffect(targetPhoto?.id, effectiveFolder) {
         refreshLinks()
     }
 
@@ -105,7 +108,7 @@ fun ShareModalDialog(
             linksState?.hellomyphotosUrl
         }
 
-        if (!targetUrl.isNullOrBlank()) {
+        if (!createNewLinkToggle && !targetUrl.isNullOrBlank()) {
             if (openQr) {
                 qrModalUrl = targetUrl
                 qrModalTitle = if (favoritesOnly) "Scan Favorites Only QR" else "Scan Hellomyphotos Link"
@@ -118,12 +121,14 @@ fun ShareModalDialog(
             return
         }
 
-        // Generate on demand when user clicks Copy Link or Show QR
+        // Generate on demand when user clicks Copy Link or Show QR (or when Create New Link is toggled on)
+        val shouldForceNew = createNewLinkToggle
         isGeneratingHellomyphotos = true
         if (targetPhoto != null) {
-            viewModel.generatePhotoHellomyphotosLink(targetPhoto) { result ->
+            viewModel.generatePhotoHellomyphotosLink(targetPhoto, forceNew = shouldForceNew) { result ->
                 isGeneratingHellomyphotos = false
                 result.onSuccess { url ->
+                    createNewLinkToggle = false
                     linksState = linksState?.copy(
                         hellomyphotosUrl = url
                     )
@@ -140,9 +145,14 @@ fun ShareModalDialog(
                 }
             }
         } else {
-            viewModel.generateFolderHellomyphotosLink(favoritesOnly = favoritesOnly) { result ->
+            viewModel.generateFolderHellomyphotosLink(
+                favoritesOnly = favoritesOnly,
+                forceNew = shouldForceNew,
+                targetSessionId = effectiveFolder
+            ) { result ->
                 isGeneratingHellomyphotos = false
                 result.onSuccess { url ->
+                    createNewLinkToggle = false
                     linksState = if (favoritesOnly) {
                         linksState?.copy(hellomyphotosFavoritesUrl = url)
                     } else {
@@ -311,7 +321,47 @@ fun ShareModalDialog(
                             isGenerating = isGeneratingHellomyphotos,
                             emptyMessage = "Link not generated yet. Tap Copy Link or Show QR to generate.",
                             onCopy = { handleHellomyphotosAction(openQr = false, favoritesOnly = false) },
-                            onShowQr = { handleHellomyphotosAction(openQr = true, favoritesOnly = false) }
+                            onShowQr = { handleHellomyphotosAction(openQr = true, favoritesOnly = false) },
+                            extraContent = {
+                                if (!linksState?.hellomyphotosUrl.isNullOrBlank()) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(Slate900.copy(alpha = 0.55f))
+                                            .clickable { createNewLinkToggle = !createNewLinkToggle }
+                                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "Create new link",
+                                                color = Slate200,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Medium
+                                            )
+                                            if (createNewLinkToggle) {
+                                                Text(
+                                                    text = "Next Copy or Show QR will generate a fresh link",
+                                                    color = Color(0xFF38BDF8),
+                                                    fontSize = 10.sp
+                                                )
+                                            }
+                                        }
+                                        Switch(
+                                            checked = createNewLinkToggle,
+                                            onCheckedChange = { createNewLinkToggle = it },
+                                            colors = SwitchDefaults.colors(
+                                                checkedThumbColor = Color.Black,
+                                                checkedTrackColor = Color(0xFF38BDF8),
+                                                uncheckedThumbColor = Slate400,
+                                                uncheckedTrackColor = Slate700
+                                            )
+                                        )
+                                    }
+                                }
+                            }
                         )
 
                         // ==========================================
@@ -752,7 +802,8 @@ fun ShareCard(
     isGenerating: Boolean = false,
     emptyMessage: String = "Link not available",
     onCopy: () -> Unit,
-    onShowQr: () -> Unit
+    onShowQr: () -> Unit,
+    extraContent: (@Composable () -> Unit)? = null
 ) {
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -848,6 +899,8 @@ fun ShareCard(
                         )
                     }
                 }
+
+                extraContent?.invoke()
 
                 // Action Buttons: Copy Link & Show QR
                 Row(

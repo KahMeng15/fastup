@@ -628,21 +628,21 @@ class MainViewModel : ViewModel() {
         }
     }
 
-    fun fetchFolderShareLinks(onResult: (DualShareLinks) -> Unit) {
+    fun fetchFolderShareLinks(targetSessionId: String = sessionId, onResult: (DualShareLinks) -> Unit) {
         viewModelScope.launch {
-            var existingAllShare = uploadManager.shareSession.value?.takeIf { it.sessionId == sessionId }?.shareUrl
-            var existingFavShare = uploadManager.shareSessionFavorites.value?.takeIf { it.sessionId == sessionId }?.shareUrl
+            var existingAllShare = uploadManager.shareSession.value?.takeIf { it.sessionId == targetSessionId }?.shareUrl
+            var existingFavShare = uploadManager.shareSessionFavorites.value?.takeIf { it.sessionId == targetSessionId }?.shareUrl
 
             // If not cached locally in memory, query server staging session to discover any existing active links
             if (existingAllShare == null || existingFavShare == null) {
-                val (serverAll, serverFav) = uploadManager.apiClient.fetchSessionShares(sessionId)
+                val (serverAll, serverFav) = uploadManager.apiClient.fetchSessionShares(targetSessionId)
                 if (existingAllShare == null && serverAll != null) {
                     existingAllShare = serverAll
-                    uploadManager.setShareSession(ShareSessionInfo(sessionId = sessionId, shareUrl = serverAll), favoritesOnly = false)
+                    uploadManager.setShareSession(ShareSessionInfo(sessionId = targetSessionId, shareUrl = serverAll), favoritesOnly = false)
                 }
                 if (existingFavShare == null && serverFav != null) {
                     existingFavShare = serverFav
-                    uploadManager.setShareSession(ShareSessionInfo(sessionId = sessionId, shareUrl = serverFav), favoritesOnly = true)
+                    uploadManager.setShareSession(ShareSessionInfo(sessionId = targetSessionId, shareUrl = serverFav), favoritesOnly = true)
                 }
             }
 
@@ -651,7 +651,7 @@ class MainViewModel : ViewModel() {
             var gdriveStatus = "NOT_INITIALIZED"
 
             // 1. Check Google Drive folder sync info (pure read query, does not generate links)
-            val gdriveRes = uploadManager.apiClient.fetchFolderGDriveSync(sessionId)
+            val gdriveRes = uploadManager.apiClient.fetchFolderGDriveSync(targetSessionId)
             gdriveRes.onSuccess { info ->
                 if (info.synced && info.sync != null) {
                     isSynced = true
@@ -664,7 +664,7 @@ class MainViewModel : ViewModel() {
             }
 
             val result = DualShareLinks(
-                title = "Folder: $sessionId",
+                title = "Folder: $targetSessionId",
                 hellomyphotosUrl = existingAllShare,
                 hellomyphotosFavoritesUrl = existingFavShare,
                 gdriveUrl = gdriveLink,
@@ -678,9 +678,19 @@ class MainViewModel : ViewModel() {
         }
     }
 
-    fun generateFolderHellomyphotosLink(favoritesOnly: Boolean = false, onResult: (Result<String>) -> Unit) {
+    fun generateFolderHellomyphotosLink(
+        favoritesOnly: Boolean = false,
+        forceNew: Boolean = false,
+        targetSessionId: String = sessionId,
+        onResult: (Result<String>) -> Unit
+    ) {
         viewModelScope.launch {
-            val res = uploadManager.apiClient.createShareLink(sessionId, onlyFavorites = favoritesOnly)
+            val res = uploadManager.apiClient.createShareLink(
+                sessionId = targetSessionId,
+                onlyFavorites = favoritesOnly,
+                forceNew = forceNew,
+                photographerName = photographerName.value
+            )
             res.onSuccess { info ->
                 uploadManager.setShareSession(info, favoritesOnly = favoritesOnly)
             }
@@ -751,7 +761,11 @@ class MainViewModel : ViewModel() {
         }
     }
 
-    fun generatePhotoHellomyphotosLink(photo: PhotoItem, onResult: (Result<String>) -> Unit) {
+    fun generatePhotoHellomyphotosLink(
+        photo: PhotoItem,
+        forceNew: Boolean = false,
+        onResult: (Result<String>) -> Unit
+    ) {
         viewModelScope.launch {
             var mediaId = photo.serverMediaId
             if (mediaId == null) {
@@ -772,7 +786,12 @@ class MainViewModel : ViewModel() {
                 return@launch
             }
 
-            val res = uploadManager.apiClient.createMediaShareLink(sessionId, mediaId)
+            val res = uploadManager.apiClient.createMediaShareLink(
+                sessionId = sessionId,
+                mediaId = mediaId,
+                forceNew = forceNew,
+                photographerName = photographerName.value
+            )
             withContext(Dispatchers.Main) {
                 onResult(res.map { it.shareUrl })
             }
