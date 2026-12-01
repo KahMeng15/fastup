@@ -56,6 +56,7 @@ fun SettingsScreen(viewModel: MainViewModel) {
     var showPairDialog by remember { mutableStateOf(false) }
     var showFolderDialog by remember { mutableStateOf(false) }
     var showLogsDialog by remember { mutableStateOf(false) }
+    var logRetentionDays by remember { mutableStateOf(com.fastup.util.AppLogger.getRetentionDays(context)) }
     var pairOtpCode by remember { mutableStateOf("") }
     var isPairing by remember { mutableStateOf(false) }
     var pairErrorMessage by remember { mutableStateOf<String?>(null) }
@@ -1423,6 +1424,43 @@ fun SettingsScreen(viewModel: MainViewModel) {
                     fontSize = 13.sp,
                     lineHeight = 18.sp
                 )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Log Retention",
+                        color = Slate300,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(3, 7, 14, 30).forEach { days ->
+                            val selected = logRetentionDays == days
+                            Box(
+                                modifier = Modifier
+                                    .background(
+                                        color = if (selected) Blue500.copy(alpha = 0.25f) else Slate700,
+                                        shape = RoundedCornerShape(6.dp)
+                                    )
+                                    .clickable {
+                                        logRetentionDays = days
+                                        com.fastup.util.AppLogger.setRetentionDays(context, days)
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 5.dp)
+                            ) {
+                                Text(
+                                    text = "${days}d",
+                                    color = if (selected) Blue400 else Slate300,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                )
+                            }
+                        }
+                    }
+                }
 
                 Button(
                     onClick = { showLogsDialog = true },

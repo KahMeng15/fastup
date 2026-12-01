@@ -6,6 +6,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.os.Build
 import com.fastup.upload.UploadManager
+import com.fastup.util.AppLogger
 import com.fastup.util.UploadNotificationManager
 
 class FastUpApp : Application() {
@@ -19,6 +20,7 @@ class FastUpApp : Application() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        AppLogger.init(this)
         createNotificationChannels()
         uploadManager = UploadManager(this)
         uploadNotificationManager = UploadNotificationManager(this)
