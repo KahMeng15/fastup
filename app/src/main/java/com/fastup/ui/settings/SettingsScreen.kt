@@ -57,6 +57,12 @@ fun SettingsScreen(viewModel: MainViewModel) {
     var showFolderDialog by remember { mutableStateOf(false) }
     var showLogsDialog by remember { mutableStateOf(false) }
     var logRetentionDays by remember { mutableStateOf(com.fastup.util.AppLogger.getRetentionDays(context)) }
+    var autoReconnectStuckBuffer by remember {
+        mutableStateOf(
+            context.getSharedPreferences("fastup_settings", android.content.Context.MODE_PRIVATE)
+                .getBoolean("auto_reconnect_stuck_buffer", true)
+        )
+    }
     var pairOtpCode by remember { mutableStateOf("") }
     var isPairing by remember { mutableStateOf(false) }
     var pairErrorMessage by remember { mutableStateOf<String?>(null) }
@@ -1424,6 +1430,43 @@ fun SettingsScreen(viewModel: MainViewModel) {
                     fontSize = 13.sp,
                     lineHeight = 18.sp
                 )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text(
+                            text = "Auto-Reconnect on Stuck Buffer",
+                            color = Slate200,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            text = "Reset USB camera session if RAM retirement (0xC202) stalls for 12s",
+                            color = Slate400,
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp
+                        )
+                    }
+                    Switch(
+                        checked = autoReconnectStuckBuffer,
+                        onCheckedChange = { enabled ->
+                            autoReconnectStuckBuffer = enabled
+                            context.getSharedPreferences("fastup_settings", android.content.Context.MODE_PRIVATE)
+                                .edit()
+                                .putBoolean("auto_reconnect_stuck_buffer", enabled)
+                                .apply()
+                        },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Slate100,
+                            checkedTrackColor = Blue500,
+                            uncheckedThumbColor = Slate400,
+                            uncheckedTrackColor = Slate700
+                        )
+                    )
+                }
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),

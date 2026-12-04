@@ -82,6 +82,30 @@ class UsbCameraManager(
     @Volatile private var lastCaptureTimeMs = 0L
     private val pendingCaptureCount = java.util.concurrent.atomic.AtomicInteger(0)
     private var quietPeriodJob: Job? = null
+    private var bufferWatchdogJob: Job? = null
+
+    private fun isAutoReconnectEnabled(): Boolean {
+        return context.getSharedPreferences("fastup_settings", Context.MODE_PRIVATE)
+            .getBoolean("auto_reconnect_stuck_buffer", true)
+    }
+
+    private fun startBufferWatchdog() {
+        bufferWatchdogJob?.cancel()
+        if (!isAutoReconnectEnabled()) return
+        bufferWatchdogJob = scope.launch {
+            delay(12_000L)
+            if (_connectionState.value == CameraConnectionState.CONNECTED &&
+                !transferMutex.isLocked &&
+                photoChannel.isEmpty
+            ) {
+                Log.w(TAG, "Buffer stall detected (no 0xC202 after 12s); auto-reconnecting camera...")
+                AppLogger.w("UsbTransfer", "Buffer stall detected (no 0xC202 after 12s); auto-reconnecting camera...")
+                disconnect()
+                delay(1000L)
+                scanForCamera()
+            }
+        }
+    }
 
     private fun scheduleLiveViewResume(delayMs: Long = 2500L) {
         quietPeriodJob?.cancel()
@@ -478,10 +502,15 @@ class UsbCameraManager(
                             SonyPtpConstants.PHOTO_OBJECT_HANDLE
                         }
                         photoChannel.trySend(targetHandle)
+                        AppLogger.d("UsbTransfer", "Photo event 0x${eventCode.toString(16)} handle=0x${targetHandle.toString(16)}")
+                        startBufferWatchdog()
                     } else if (eventCode == 0xC202) {
                         // 0xC202 is Sony SDIE_ObjectRemoved indicating the camera RAM has retired the previous object.
                         // Do NOT send to photoChannel! A second spurious drain request will crash the camera while it writes to SD.
+                        bufferWatchdogJob?.cancel()
+                        bufferWatchdogJob = null
                         Log.i(TAG, "Sony Camera confirmed object retired from RAM (0xC202)")
+                        AppLogger.d("UsbTransfer", "Camera retired object from RAM (0xC202)")
                         // Trigger adaptive recovery: give 2000ms after RAM retirement for SD write to complete
                         lastCaptureTimeMs = System.currentTimeMillis()
                         if (pendingCaptureCount.get() <= 0 && photoChannel.isEmpty) {
@@ -514,6 +543,7 @@ class UsbCameraManager(
                 val info = d.getObjectInfo(currentHandle, retries = 2)
                 if (info == null) {
                     Log.w(TAG, "No object info found for handle 0x${currentHandle.toString(16)}")
+                    AppLogger.w("UsbTransfer", "No object info for handle 0x${currentHandle.toString(16)}")
                     return@withLock
                 }
 
@@ -535,6 +565,7 @@ class UsbCameraManager(
                     )
                 }
                 Log.i(TAG, "Downloading photo handle 0x${currentHandle.toString(16)} -> $fileName (size: $expectedSize bytes, discardRaw=$shouldDiscard)")
+                AppLogger.i("UsbTransfer", "Downloading $fileName ($expectedSize bytes, discardRaw=$shouldDiscard)")
 
                 val sessionFolder = com.fastup.FastUpApp.instance.uploadManager.currentSessionId.trim().ifEmpty { "weddings" }
                 val storageDir = File(context.getExternalFilesDir(null), "tether_captures/$sessionFolder").apply { mkdirs() }
@@ -633,6 +664,8 @@ class UsbCameraManager(
     }
 
     fun disconnect() {
+        bufferWatchdogJob?.cancel()
+        bufferWatchdogJob = null
         stopLiveView()
         _connectionState.value = CameraConnectionState.DISCONNECTED
         eventJob?.cancel()
