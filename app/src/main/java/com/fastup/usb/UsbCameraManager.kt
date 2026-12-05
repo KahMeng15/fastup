@@ -59,6 +59,35 @@ class UsbCameraManager(
     private var driver: SonyPtpDriver? = null
     private var connectJob: Job? = null
 
+    // Maps camera base filename (e.g. "DSC01746") -> (uniqueBase, timestampMs) for 60s
+    // so RAW + JPEG pairs from the same shutter press share the same unique base name.
+    private val recentCaptureBaseNames = mutableMapOf<String, Pair<String, Long>>()
+
+    /**
+     * Generates a collision-free filename while preserving RAW+JPEG pairing for simultaneous captures.
+     */
+    @Synchronized
+    private fun generateUniqueCaptureFileName(rawFileName: String): String {
+        val now = System.currentTimeMillis()
+        recentCaptureBaseNames.entries.removeAll { now - it.value.second > 60_000L }
+
+        val dotIdx = rawFileName.lastIndexOf('.')
+        val base = if (dotIdx > 0) rawFileName.substring(0, dotIdx) else rawFileName
+        val ext = if (dotIdx > 0) rawFileName.substring(dotIdx) else ""
+
+        val existing = recentCaptureBaseNames[base]
+        val uniqueBase = if (existing != null) {
+            existing.first
+        } else {
+            val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date(now))
+            val rand = Integer.toHexString((Math.random() * 0xFFFF).toInt()).padStart(4, '0')
+            "${base}_${stamp}_${rand}".also {
+                recentCaptureBaseNames[base] = Pair(it, now)
+            }
+        }
+        return "$uniqueBase$ext"
+    }
+
     private val _connectionState = MutableStateFlow(CameraConnectionState.DISCONNECTED)
     val connectionState: StateFlow<CameraConnectionState> = _connectionState.asStateFlow()
 
@@ -547,7 +576,8 @@ class UsbCameraManager(
                     return@withLock
                 }
 
-                val fileName = info.first.takeIf { it.isNotBlank() } ?: "DSC_${System.currentTimeMillis()}.JPG"
+                val rawFileName = info.first.takeIf { it.isNotBlank() } ?: "DSC_${System.currentTimeMillis()}.JPG"
+                val fileName = generateUniqueCaptureFileName(rawFileName)
                 val expectedSize = info.second
                 val isRaw = fileName.endsWith(".arw", ignoreCase = true)
 
@@ -572,7 +602,19 @@ class UsbCameraManager(
                 val targetFile = if (shouldDiscard) {
                     File(context.cacheDir, "temp_discard_${System.currentTimeMillis()}.arw")
                 } else {
-                    File(storageDir, fileName)
+                    val candidate = File(storageDir, fileName)
+                    if (candidate.exists()) {
+                        val dotIdx = fileName.lastIndexOf('.')
+                        val uniqueName = if (dotIdx > 0) {
+                            "${fileName.substring(0, dotIdx)}_${System.currentTimeMillis()}${fileName.substring(dotIdx)}"
+                        } else {
+                            "${fileName}_${System.currentTimeMillis()}"
+                        }
+                        AppLogger.w("UsbTransfer", "Filename collision for $fileName; saving as $uniqueName")
+                        File(storageDir, uniqueName)
+                    } else {
+                        candidate
+                    }
                 }
 
                 var lastSpeedUpdate = System.currentTimeMillis()

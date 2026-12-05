@@ -44,6 +44,47 @@ class UploadManager(private val context: Context) {
     private val uploadedPrefs = context.getSharedPreferences("fastup_uploaded_photos", Context.MODE_PRIVATE)
     private val favoritePrefs = context.getSharedPreferences("fastup_favorite_photos", Context.MODE_PRIVATE)
 
+    init {
+        migrateLegacyUploadedPrefsIfNeeded()
+    }
+
+    private fun uploadedKey(sessionId: String, name: String): String =
+        "${sessionId.trim().trim('/')}/$name"
+
+    private fun isPhotoUploaded(sessionId: String, name: String): Boolean {
+        if (uploadedPrefs.getBoolean(uploadedKey(sessionId, name), false)) return true
+        // Legacy fallback only for non-unique filenames; unique timestamped captures never fall back.
+        val isUniqueName = Regex(".*_\\d{8}_\\d{6}_[0-9a-f]{4}(\\.[^.]+)?$", RegexOption.IGNORE_CASE).matches(name)
+        return !isUniqueName && uploadedPrefs.getBoolean(name, false)
+    }
+
+    private fun migrateLegacyUploadedPrefsIfNeeded() {
+        if (!prefs.getBoolean("pref_uploaded_prefs_scoped_v2", false)) {
+            prefs.edit().putBoolean("pref_uploaded_prefs_scoped_v2", true).apply()
+            Log.i(TAG, "Enabled session-scoped uploadedPrefs keys (preserving legacy history)")
+        }
+        if (!prefs.getBoolean("pref_legacy_recover_v3", false)) {
+            prefs.edit().putBoolean("pref_legacy_recover_v3", true).apply()
+            if (uploadedPrefs.all.isEmpty()) {
+                val baseDir = File(context.getExternalFilesDir(null), "tether_captures")
+                if (baseDir.exists()) {
+                    val uniqueRegex = Regex(".*_\\d{8}_\\d{6}_[0-9a-f]{4}(\\.[^.]+)?$", RegexOption.IGNORE_CASE)
+                    val editor = uploadedPrefs.edit()
+                    var count = 0
+                    baseDir.walkTopDown().filter { it.isFile }.forEach { f ->
+                        if (!uniqueRegex.matches(f.name)) {
+                            editor.putBoolean(f.name, true)
+                            editor.putBoolean(f.nameWithoutExtension, true)
+                            count++
+                        }
+                    }
+                    editor.apply()
+                    Log.i(TAG, "Recovered upload status for $count legacy local files")
+                }
+            }
+        }
+    }
+
     // Preferences & Settings State
     var serverUrl: String = prefs.getString(PREF_SERVER_URL, "http://10.0.0.43:8000") ?: "http://10.0.0.43:8000"
         set(value) {
@@ -461,9 +502,9 @@ class UploadManager(private val context: Context) {
 
                     serverPhotos.forEach { sp ->
                         val fileName = sp.fileName
-                        editor.putBoolean(fileName, true)
+                        editor.putBoolean(uploadedKey(currentSessionId, fileName), true)
                         val base = fileName.substringBeforeLast(".")
-                        editor.putBoolean(base, true)
+                        editor.putBoolean(uploadedKey(currentSessionId, base), true)
                         curationByFileName[fileName] = sp
                         curationByBaseName[base] = sp
                     }
@@ -471,10 +512,10 @@ class UploadManager(private val context: Context) {
 
                     _photos.update { list ->
                         list.map { photo ->
-                            val isCompleted = uploadedPrefs.getBoolean(photo.id, false) ||
-                                (photo.rawFile != null && uploadedPrefs.getBoolean(photo.rawFile.name, false)) ||
-                                (photo.jpegFile != null && uploadedPrefs.getBoolean(photo.jpegFile.name, false)) ||
-                                uploadedPrefs.getBoolean(photo.fileName, false)
+                            val isCompleted = isPhotoUploaded(currentSessionId, photo.id) ||
+                                (photo.rawFile != null && isPhotoUploaded(currentSessionId, photo.rawFile.name)) ||
+                                (photo.jpegFile != null && isPhotoUploaded(currentSessionId, photo.jpegFile.name)) ||
+                                isPhotoUploaded(currentSessionId, photo.fileName)
 
                             val baseName = photo.fileName.substringBeforeLast(".")
                             val serverCuration = curationByFileName[photo.fileName]
@@ -569,8 +610,8 @@ class UploadManager(private val context: Context) {
 
                 val totalSize = (raw?.length() ?: 0L) + (jpeg?.length() ?: 0L).let { if (raw == null) primaryFile.length() else it }
 
-                val isUploaded = uploadedPrefs.getBoolean(base, false) ||
-                        groupFiles.any { uploadedPrefs.getBoolean(it.name, false) }
+                val isUploaded = isPhotoUploaded(currentSessionId, base) ||
+                        groupFiles.any { isPhotoUploaded(currentSessionId, it.name) }
                 val isFav = favoritePrefs.getBoolean(base, false) ||
                         groupFiles.any { favoritePrefs.getBoolean(it.name, false) }
 
@@ -1171,10 +1212,10 @@ class UploadManager(private val context: Context) {
                 scheduleAutoRetryPending()
 
                 val editor = uploadedPrefs.edit()
-                editor.putBoolean(photoId, true)
+                editor.putBoolean(uploadedKey(currentSessionId, photoId), true)
                 filesToUpload.forEach { f ->
-                    editor.putBoolean(f.name, true)
-                    editor.putBoolean(f.nameWithoutExtension, true)
+                    editor.putBoolean(uploadedKey(currentSessionId, f.name), true)
+                    editor.putBoolean(uploadedKey(currentSessionId, f.nameWithoutExtension), true)
                 }
                 editor.apply()
 

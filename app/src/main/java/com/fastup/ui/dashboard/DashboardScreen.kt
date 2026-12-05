@@ -192,7 +192,7 @@ fun DashboardScreen(
         }
     }
 
-    val latestPhoto = photos.firstOrNull()
+    val latestPhoto = remember(photos) { photos.maxByOrNull { it.timestamp } }
 
     // Header label timeout when idle (stays visible for 4s, fades on idle, tap screen to reveal)
     var isHeaderVisible by remember { mutableStateOf(true) }
