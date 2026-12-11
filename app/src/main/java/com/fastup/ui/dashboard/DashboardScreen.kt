@@ -347,7 +347,7 @@ fun DashboardScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "LATEST CAPTURE: ${latestPhoto.fileName}",
+                                text = "LATEST CAPTURE: ${latestPhoto.displayFileName}",
                                 color = Slate100,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
@@ -411,7 +411,41 @@ fun DashboardScreen(
     }
 
     @Composable
-    fun ColumnScope.DashboardControlsContent(isLandscapeLayout: Boolean) {
+    fun DashboardHeader(isLandscapeLayout: Boolean) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = if (isLandscapeLayout) 4.dp else 12.dp)
+                .padding(top = if (isLandscapeLayout) 4.dp else 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "FastUp Dashboard",
+                color = Slate100,
+                fontSize = if (isLandscapeLayout) 17.sp else 20.sp,
+                fontWeight = FontWeight.Bold
+            )
+
+            FilledTonalButton(
+                onClick = { showShareDialog = true },
+                shape = RoundedCornerShape(8.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = Blue600.copy(alpha = 0.25f),
+                    contentColor = Blue400
+                ),
+                modifier = Modifier.height(28.dp)
+            ) {
+                Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(13.dp))
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("Share Event", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+
+    @Composable
+    fun ColumnScope.DashboardControlsContent(isLandscapeLayout: Boolean, showHeader: Boolean = true) {
         val (cameraStatusText, cameraStatusColor) = when (cameraState) {
             CameraConnectionState.CONNECTED -> Pair("Ready", Emerald500)
             CameraConnectionState.CAPTURING -> Pair("Capturing", Amber500)
@@ -460,36 +494,9 @@ fun DashboardScreen(
             else -> Emerald500
         }
 
-        // 1. Heading
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = if (isLandscapeLayout) 4.dp else 12.dp)
-                .padding(top = if (isLandscapeLayout) 4.dp else 10.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = "FastUp Dashboard",
-                color = Slate100,
-                fontSize = if (isLandscapeLayout) 17.sp else 20.sp,
-                fontWeight = FontWeight.Bold
-            )
-
-            FilledTonalButton(
-                onClick = { showShareDialog = true },
-                shape = RoundedCornerShape(8.dp),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                colors = ButtonDefaults.filledTonalButtonColors(
-                    containerColor = Blue600.copy(alpha = 0.25f),
-                    contentColor = Blue400
-                ),
-                modifier = Modifier.height(28.dp)
-            ) {
-                Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(13.dp))
-                Spacer(modifier = Modifier.width(4.dp))
-                Text("Share Event", fontSize = 11.sp, fontWeight = FontWeight.Bold)
-            }
+        // 1. Heading (rendered sticky above the scroll area in portrait; inline in landscape)
+        if (showHeader) {
+            DashboardHeader(isLandscapeLayout = isLandscapeLayout)
         }
 
         // 1.5 Dedicated Alert & Issue Card (Appears dynamically when local or upload issues exist)
@@ -876,6 +883,9 @@ fun DashboardScreen(
             }
         }
     } else {
+        // Portrait: viewfinder and header stay sticky; everything below scrolls so the
+        // user can always reach status cards, telemetry and captures even when the
+        // alerts card expands and fills the viewport.
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -895,7 +905,16 @@ fun DashboardScreen(
                     .aspectRatio(3f / 2f)
             )
 
-            DashboardControlsContent(isLandscapeLayout = false)
+            DashboardHeader(isLandscapeLayout = false)
+
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                DashboardControlsContent(isLandscapeLayout = false, showHeader = false)
+            }
         }
     }
 

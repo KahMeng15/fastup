@@ -88,6 +88,14 @@ data class PhotoItem(
     val displayFile: File
         get() = previewFile ?: jpegFile ?: localFile
 
+    /**
+     * Name of the file actually shown by [displayFile]. For a RAW+JPEG pair, displayFile
+     * resolves to the JPEG/preview while fileName refers to the RAW primary — use this
+     * whenever a label is shown next to the preview so the two can't disagree.
+     */
+    val displayFileName: String
+        get() = displayFile.name
+
     val isRaw: Boolean
         get() = fileName.endsWith(".arw", ignoreCase = true) || rawFile != null
 

@@ -338,6 +338,9 @@ class SonyPtpDriver(
         Log.i(TAG, "downloadObject header: length=${header.length}, type=${header.type}, code=0x${header.code.toString(16)}, tid=${header.transactionId}")
 
         if (header.type == SonyPtpConstants.PTP_CONTAINER_RESPONSE) {
+            // Camera rejected the transfer (e.g. object not ready). The response container
+            // IS the end of this transaction — nothing further to consume — but we must
+            // not leave the pipe expecting more data for this transaction id.
             Log.e(TAG, "Camera returned PTP Response container directly: code=0x${header.code.toString(16)}")
             return false
         }
@@ -355,6 +358,7 @@ class SonyPtpDriver(
         }
 
         var bytesReceived = 0L
+        var transferInterrupted = false
 
         var responseAlreadyConsumed = false
         FileOutputStream(destinationFile).use { fos ->
@@ -378,6 +382,7 @@ class SonyPtpDriver(
                     val chunkRead = connection.bulkTransfer(bulkIn, buffer, buffer.size, 10000)
                     if (chunkRead <= 0) {
                         Log.e(TAG, "USB transfer interrupted while downloading handle 0x${handle.toString(16)} ($bytesReceived / $knownTotal)")
+                        transferInterrupted = true
                         break
                     }
                     val toWrite = minOf(chunkRead.toLong(), knownTotal - bytesReceived).toInt()
@@ -407,14 +412,20 @@ class SonyPtpDriver(
             fos.flush()
         }
 
-        // Consume trailing PTP Response packet if not already bundled with data
+        // Consume trailing PTP Response packet if not already bundled with data.
+        // This MUST happen on every completed-or-truncated transaction: leaving an
+        // unconsumed response in the bulk pipe desyncs every subsequent transfer and
+        // can wedge the camera's object in RAM (stuck buffer).
         if (!responseAlreadyConsumed) {
             val resp = readTransactionResponse()
+            if (resp == null) {
+                Log.w(TAG, "Object 0x${handle.toString(16)} download finished but trailing PTP response was not received")
+            }
             Log.i(TAG, "Completed object 0x${handle.toString(16)} download: $bytesReceived bytes, resp=0x${resp?.code?.toString(16)}")
         } else {
             Log.i(TAG, "Completed object 0x${handle.toString(16)} download: $bytesReceived bytes (response in payload)")
         }
-        return bytesReceived > 0
+        return bytesReceived > 0 && !transferInterrupted
     }
 
     @Volatile

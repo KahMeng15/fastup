@@ -113,25 +113,114 @@ class UsbCameraManager(
     private var quietPeriodJob: Job? = null
     private var bufferWatchdogJob: Job? = null
 
+    // Stall detection: a 0xC201 photo event whose object was never confirmed retired
+    // (0xC202) and whose transfer is no longer in flight means the camera is still
+    // holding the object in RAM — its capture pipeline stays blocked until replug
+    // unless we drain it.
+    @Volatile private var lastPhotoEventTimeMs = 0L
+    @Volatile private var lastRetireTimeMs = 0L
+    @Volatile private var lastTransferEndTimeMs = 0L
+
+    // Objects the camera has announced (0xC201) but not confirmed retired (0xC202).
+    // Unlike pendingCaptureCount (which tracks queued downloads), this mirrors the
+    // camera's RAM occupancy: if it stays > 0, the camera buffer is stuck.
+    private val unretiredObjects = java.util.concurrent.atomic.AtomicInteger(0)
+
     private fun isAutoReconnectEnabled(): Boolean {
         return context.getSharedPreferences("fastup_settings", Context.MODE_PRIVATE)
             .getBoolean("auto_reconnect_stuck_buffer", true)
     }
 
+    /**
+     * Periodic watchdog that detects objects stuck in camera RAM.
+     *
+     * Runs every 5s while the camera is connected. A stall is declared when a photo
+     * event (0xC201) arrived, no 0xC202 retire followed it, and no transfer has been
+     * in flight for STALL_TIMEOUT_MS — i.e. the app finished (or failed) the download
+     * but the camera never confirmed the object left its RAM buffer.
+     *
+     * Recovery escalates in two steps:
+     *  1. Drain request: re-issue GetObject on PHOTO_OBJECT_HANDLE to nudge the camera
+     *     into completing/retiring the object without dropping the USB session.
+     *  2. If the drain also fails to produce a 0xC202, tear down and reconnect.
+     */
     private fun startBufferWatchdog() {
-        bufferWatchdogJob?.cancel()
         if (!isAutoReconnectEnabled()) return
+        if (bufferWatchdogJob?.isActive == true) return
         bufferWatchdogJob = scope.launch {
-            delay(12_000L)
-            if (_connectionState.value == CameraConnectionState.CONNECTED &&
-                !transferMutex.isLocked &&
-                photoChannel.isEmpty
-            ) {
-                Log.w(TAG, "Buffer stall detected (no 0xC202 after 12s); auto-reconnecting camera...")
-                AppLogger.w("UsbTransfer", "Buffer stall detected (no 0xC202 after 12s); auto-reconnecting camera...")
-                disconnect()
-                delay(1000L)
-                scanForCamera()
+            Log.i(TAG, "Buffer watchdog started")
+            try {
+                while (isActive &&
+                    _connectionState.value != CameraConnectionState.DISCONNECTED &&
+                    _connectionState.value != CameraConnectionState.ERROR
+                ) {
+                    delay(5_000L)
+                    val d = driver ?: break
+                    val now = System.currentTimeMillis()
+                    val stalled = unretiredObjects.get() > 0 &&
+                            lastRetireTimeMs < lastPhotoEventTimeMs &&
+                            now - lastPhotoEventTimeMs > STALL_TIMEOUT_MS &&
+                            !transferMutex.isLocked && photoChannel.isEmpty
+                    if (stalled) {
+                        Log.w(TAG, "Buffer stall detected: photo event seen but no 0xC202 retire in ${STALL_TIMEOUT_MS / 1000}s; issuing drain request...")
+                        AppLogger.w("UsbTransfer", "Buffer stall detected: photo event seen but no 0xC202 retire; issuing drain request...")
+                        val drained = drainStuckObject(d)
+                        if (drained) {
+                            Log.i(TAG, "Drain request succeeded; waiting for camera 0xC202 retire confirmation...")
+                            // Give the camera a window to emit 0xC202; if it does, the next
+                            // watchdog tick sees unretiredObjects == 0 and stays quiet.
+                            delay(4_000L)
+                            if (unretiredObjects.get() <= 0) {
+                                Log.i(TAG, "Camera confirmed retire after drain; buffer cleared without reconnect.")
+                                AppLogger.i("UsbTransfer", "Camera confirmed retire after drain; buffer cleared without reconnect.")
+                            }
+                        } else {
+                            Log.w(TAG, "Drain request failed; reconnecting camera...")
+                            AppLogger.w("UsbTransfer", "Drain request failed; reconnecting camera...")
+                            disconnect()
+                            delay(1000L)
+                            scanForCamera()
+                            break
+                        }
+                    }
+                }
+            } finally {
+                Log.i(TAG, "Buffer watchdog stopped")
+            }
+        }
+    }
+
+    private fun stopBufferWatchdog() {
+        bufferWatchdogJob?.cancel()
+        bufferWatchdogJob = null
+    }
+
+    /**
+     * Attempts to unstick an object held in camera RAM by re-issuing GetObject on the
+     * photo object handle. If the camera still has the object, this completes the
+     * transfer (or triggers the camera to flush it), which should produce a 0xC202.
+     */
+    private suspend fun drainStuckObject(d: SonyPtpDriver): Boolean {
+        return transferMutex.withLock {
+            try {
+                _connectionState.value = CameraConnectionState.CAPTURING
+                val targetFile = File(context.cacheDir, "stuck_drain_${System.currentTimeMillis()}.bin")
+                val success = d.downloadObject(
+                    SonyPtpConstants.PHOTO_OBJECT_HANDLE,
+                    targetFile,
+                    expectedSize = 0L
+                )
+                targetFile.delete()
+                Log.i(TAG, "Stuck-object drain ${if (success) "completed" else "returned false"}")
+                success
+            } catch (e: Exception) {
+                Log.w(TAG, "Stuck-object drain failed: ${e.message}")
+                false
+            } finally {
+                if (_connectionState.value == CameraConnectionState.CAPTURING) {
+                    _connectionState.value = CameraConnectionState.CONNECTED
+                }
+                lastTransferEndTimeMs = System.currentTimeMillis()
             }
         }
     }
@@ -532,12 +621,16 @@ class UsbCameraManager(
                         }
                         photoChannel.trySend(targetHandle)
                         AppLogger.d("UsbTransfer", "Photo event 0x${eventCode.toString(16)} handle=0x${targetHandle.toString(16)}")
+                        lastPhotoEventTimeMs = System.currentTimeMillis()
+                        unretiredObjects.incrementAndGet()
                         startBufferWatchdog()
                     } else if (eventCode == 0xC202) {
                         // 0xC202 is Sony SDIE_ObjectRemoved indicating the camera RAM has retired the previous object.
                         // Do NOT send to photoChannel! A second spurious drain request will crash the camera while it writes to SD.
                         bufferWatchdogJob?.cancel()
                         bufferWatchdogJob = null
+                        lastRetireTimeMs = System.currentTimeMillis()
+                        val nowUnretired = unretiredObjects.updateAndGet { cur -> maxOf(0, cur - 1) }
                         Log.i(TAG, "Sony Camera confirmed object retired from RAM (0xC202)")
                         AppLogger.d("UsbTransfer", "Camera retired object from RAM (0xC202)")
                         // Trigger adaptive recovery: give 2000ms after RAM retirement for SD write to complete
@@ -690,6 +783,7 @@ class UsbCameraManager(
                 }
             } finally {
                 lastCaptureTimeMs = System.currentTimeMillis()
+                lastTransferEndTimeMs = System.currentTimeMillis()
                 val remaining = pendingCaptureCount.decrementAndGet()
                 com.fastup.FastUpApp.instance.uploadManager.refreshLocalFolders()
                 if (_connectionState.value == CameraConnectionState.CAPTURING) {
@@ -706,8 +800,7 @@ class UsbCameraManager(
     }
 
     fun disconnect() {
-        bufferWatchdogJob?.cancel()
-        bufferWatchdogJob = null
+        stopBufferWatchdog()
         stopLiveView()
         _connectionState.value = CameraConnectionState.DISCONNECTED
         eventJob?.cancel()
@@ -721,6 +814,8 @@ class UsbCameraManager(
         }
         driver = null
         currentDevice = null
+        // Session teardown clears camera RAM — any unretired objects are gone now.
+        unretiredObjects.set(0)
         Log.i(TAG, "Camera disconnected")
         AppLogger.w("Camera", "Camera disconnected")
     }
@@ -738,5 +833,8 @@ class UsbCameraManager(
         private const val TAG = "UsbCameraManager"
         private const val ACTION_USB_PERMISSION = "com.fastup.USB_PERMISSION"
         const val ACTION_TRIGGER_CAPTURE = "com.fastup.TRIGGER_CAPTURE"
+
+        // How long after a photo event without a 0xC202 retire we consider the buffer stuck.
+        private const val STALL_TIMEOUT_MS = 15_000L
     }
 }
