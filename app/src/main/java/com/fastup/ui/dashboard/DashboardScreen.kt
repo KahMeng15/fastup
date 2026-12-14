@@ -353,12 +353,6 @@ fun DashboardScreen(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
-
-                            Text(
-                                text = "Tap to inspect",
-                                color = Slate300,
-                                fontSize = 10.sp
-                            )
                         }
                     }
                 } else {
