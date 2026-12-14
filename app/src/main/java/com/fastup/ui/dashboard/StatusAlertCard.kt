@@ -178,33 +178,24 @@ private fun IssueItemRow(
         border = BorderStroke(0.5.dp, accentColor.copy(alpha = 0.3f)),
         modifier = Modifier.fillMaxWidth()
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+                .padding(horizontal = 10.dp, vertical = 8.dp)
         ) {
-            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(
-                        text = issue.title,
-                        color = Slate100,
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-                Text(
-                    text = issue.message,
-                    color = Slate300,
-                    fontSize = 11.5.sp,
-                    lineHeight = 15.sp,
-                    modifier = Modifier.padding(top = 2.dp)
-                )
-            }
+            Text(
+                text = issue.title,
+                color = Slate100,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = issue.message,
+                color = Slate300,
+                fontSize = 11.5.sp,
+                lineHeight = 15.sp,
+                modifier = Modifier.padding(top = 2.dp)
+            )
 
             if (!issue.actionLabel.isNullOrBlank() && issue.actionType != null) {
                 Button(
@@ -215,7 +206,9 @@ private fun IssueItemRow(
                     ),
                     shape = RoundedCornerShape(6.dp),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                    modifier = Modifier.height(30.dp)
+                    modifier = Modifier
+                        .padding(top = 8.dp)
+                        .height(30.dp)
                 ) {
                     Text(
                         text = issue.actionLabel,

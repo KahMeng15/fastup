@@ -22,11 +22,14 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavHostController
 import androidx.navigation.NavType
@@ -143,6 +146,17 @@ class MainActivity : ComponentActivity() {
         }
         super.onDestroy()
     }
+
+    fun setImmersiveMode(enabled: Boolean) {
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        if (enabled) {
+            controller.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        } else {
+            controller.show(WindowInsetsCompat.Type.systemBars())
+        }
+    }
 }
 
 @Composable
@@ -161,12 +175,26 @@ fun MainAppScaffold(viewModel: MainViewModel) {
     val configuration = LocalConfiguration.current
     val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
 
+    val activity = LocalContext.current as? MainActivity
+    DisposableEffect(isLandscape) {
+        activity?.setImmersiveMode(isLandscape)
+        onDispose { activity?.setImmersiveMode(false) }
+    }
+
     if (isLandscape) {
         Row(
             modifier = Modifier
                 .fillMaxSize()
                 .background(PureBlack)
         ) {
+            AppNavHost(
+                navController = navController,
+                viewModel = viewModel,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+            )
+
             if (showBottomBar) {
                 NavigationRail(
                     containerColor = PureBlack,
@@ -200,14 +228,6 @@ fun MainAppScaffold(viewModel: MainViewModel) {
                     Spacer(modifier = Modifier.weight(1f))
                 }
             }
-
-            AppNavHost(
-                navController = navController,
-                viewModel = viewModel,
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight()
-            )
         }
     } else {
         Scaffold(

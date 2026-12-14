@@ -1,13 +1,26 @@
 package com.fastup.ui.gallery
 
 import android.content.res.Configuration
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
@@ -16,7 +29,12 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontFamily
@@ -24,11 +42,20 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import com.fastup.model.PhotoItem
 import com.fastup.model.UploadStatus
 import com.fastup.ui.theme.*
 import com.fastup.ui.viewmodel.MainViewModel
+import kotlin.math.abs
+import kotlin.math.max
 
-@OptIn(ExperimentalMaterial3Api::class)
+/**
+ * Photo detail screen with:
+ * - Horizontal swipe (pager) to move between photos in the current view
+ * - Tap on the image to toggle fullscreen mode (hides top bar & metadata card)
+ * - Pinch-to-zoom on the image in both modes
+ */
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun PhotoDetailScreen(
     photoId: String,
@@ -36,13 +63,48 @@ fun PhotoDetailScreen(
     onBack: () -> Unit
 ) {
     val photos by viewModel.photos.collectAsState()
-    val photo = photos.find { it.id == photoId }
-    var showShareDialog by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
+    val curationMode by viewModel.curationViewMode.collectAsState()
+    var showShareDialog by remember { mutableStateOf(false) }
+
+    // Mirror the gallery's filter so swiping navigates within the same view.
+    // Keep the tapped photo visible even if the current filter would exclude it.
+    val swipeList = remember(photos, curationMode) {
+        val filtered = when (curationMode) {
+            "favorites" -> photos.filter { it.isFavorite }
+            "curated" -> photos.filter { it.isHero || it.burstGroupId == null }
+            else -> photos
+        }
+        val tapped = photos.find { it.id == photoId }
+        if (tapped != null && filtered.none { it.id == photoId }) {
+            filtered + tapped
+        } else {
+            filtered
+        }
+    }
+
+    val pagerState = rememberPagerState(
+        initialPage = max(0, swipeList.indexOfFirst { it.id == photoId }),
+        pageCount = { swipeList.size }
+    )
+
+    // Keep pager in sync if the photo list changes underneath us (e.g. filter switch)
+    LaunchedEffect(swipeList.size) {
+        if (pagerState.currentPage >= swipeList.size && swipeList.isNotEmpty()) {
+            pagerState.scrollToPage(swipeList.size - 1)
+        }
+    }
+
+    val currentPhoto = swipeList.getOrNull(pagerState.currentPage)
+    var isFullscreen by remember { mutableStateOf(false) }
+    var isZoomed by remember { mutableStateOf(false) }
 
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
 
-    if (photo == null) {
-        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+    // Reset fullscreen/zoom when navigating to a different photo via swipe or re-entry
+    LaunchedEffect(pagerState.currentPage) { isZoomed = false }
+
+    if (currentPhoto == null) {
+        Box(modifier = Modifier.fillMaxSize().background(Slate900), contentAlignment = Alignment.Center) {
             Text("Photo not found", color = Slate400)
         }
         return
@@ -50,107 +112,167 @@ fun PhotoDetailScreen(
 
     Scaffold(
         topBar = {
-            TopAppBar(
-                title = { Text(photo.fileName, color = Slate100, fontSize = 16.sp) },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = Slate100)
-                    }
-                },
-                actions = {
-                    IconButton(onClick = { viewModel.toggleFavorite(photo) }) {
-                        Icon(
-                            imageVector = if (photo.isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
-                            contentDescription = if (photo.isFavorite) "Remove from favorites" else "Add to favorites",
-                            tint = if (photo.isFavorite) Color(0xFFEF4444) else Slate400
+            AnimatedVisibility(visible = !isFullscreen, enter = fadeIn(), exit = fadeOut()) {
+                TopAppBar(
+                    title = {
+                        Text(
+                            text = currentPhoto.displayFileName,
+                            color = Slate100,
+                            fontSize = 16.sp,
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                         )
-                    }
-                    IconButton(onClick = { showShareDialog = true }) {
-                        Icon(Icons.Default.Share, contentDescription = "Share Links & QR", tint = Color(0xFF38BDF8))
-                    }
-                    IconButton(onClick = { viewModel.retryPhoto(photo.id) }) {
-                        Icon(Icons.Default.Upload, contentDescription = "Upload", tint = Blue500)
-                    }
-                    if (photo.burstGroupId != null || photo.burstCount > 1) {
-                        IconButton(onClick = { viewModel.openBurstDrawer(photo) }) {
-                            Icon(Icons.Default.Layers, contentDescription = "View Burst Stack", tint = Color(0xFF38BDF8))
+                    },
+                    navigationIcon = {
+                        IconButton(onClick = onBack) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = Slate100)
                         }
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = Slate900)
-            )
+                    },
+                    actions = {
+                        Text(
+                            text = "${pagerState.currentPage + 1}/${swipeList.size}",
+                            color = Slate400,
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(end = 8.dp)
+                        )
+                        IconButton(onClick = { viewModel.toggleFavorite(currentPhoto) }) {
+                            Icon(
+                                imageVector = if (currentPhoto.isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                                contentDescription = if (currentPhoto.isFavorite) "Remove from favorites" else "Add to favorites",
+                                tint = if (currentPhoto.isFavorite) Color(0xFFEF4444) else Slate400
+                            )
+                        }
+                        IconButton(onClick = { showShareDialog = true }) {
+                            Icon(Icons.Default.Share, contentDescription = "Share Links & QR", tint = Color(0xFF38BDF8))
+                        }
+                        IconButton(onClick = { viewModel.retryPhoto(currentPhoto.id) }) {
+                            Icon(Icons.Default.Upload, contentDescription = "Upload", tint = Blue500)
+                        }
+                        if (currentPhoto.burstGroupId != null || currentPhoto.burstCount > 1) {
+                            IconButton(onClick = { viewModel.openBurstDrawer(currentPhoto) }) {
+                                Icon(Icons.Default.Layers, contentDescription = "View Burst Stack", tint = Color(0xFF38BDF8))
+                            }
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = Slate900)
+                )
+            }
         },
         containerColor = Slate900
     ) { padding ->
-        if (isLandscape) {
-            Row(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(padding)
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(16.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .weight(1.2f)
-                        .fillMaxHeight()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(Color.Black),
-                    contentAlignment = Alignment.Center
-                ) {
-                    AsyncImage(
-                        model = photo.displayFile,
-                        contentDescription = photo.fileName,
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                }
+        val contentPadding = if (isFullscreen) PaddingValues(0.dp) else padding
 
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(16.dp)
+        if (isFullscreen) {
+            // Fullscreen: pager only, image fills the screen, tap anywhere to exit.
+            Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+                PhotoPager(
+                    photos = swipeList,
+                    pagerState = pagerState,
+                    contentScale = ContentScale.Fit,
+                    fillMaxSize = true,
+                    onTap = { isFullscreen = false },
+                    onZoomChanged = { isZoomed = it },
+                    modifier = Modifier.fillMaxSize()
+                )
+                // Position indicator overlay in fullscreen
+                AnimatedVisibility(
+                    visible = !isZoomed,
+                    enter = fadeIn(),
+                    exit = fadeOut(),
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 24.dp)
                 ) {
-                    PhotoMetadataCard(
-                        photo = photo,
-                        viewModel = viewModel,
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                    Surface(
+                        color = Color.Black.copy(alpha = 0.6f),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text(
+                            text = "${pagerState.currentPage + 1} / ${swipeList.size}",
+                            color = Slate200,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
+                    }
                 }
             }
         } else {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(padding)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
-            ) {
-                // Full Screen Image Preview
-                Box(
+            if (isLandscape) {
+                Row(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .height(380.dp)
-                        .background(Color.Black),
-                    contentAlignment = Alignment.Center
+                        .fillMaxSize()
+                        .padding(contentPadding)
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(16.dp)
                 ) {
-                    AsyncImage(
-                        model = photo.displayFile,
-                        contentDescription = photo.fileName,
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                }
+                    Box(
+                        modifier = Modifier
+                            .weight(1.2f)
+                            .fillMaxHeight()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color.Black)
+                    ) {
+                        PhotoPager(
+                            photos = swipeList,
+                            pagerState = pagerState,
+                            contentScale = ContentScale.Fit,
+                            fillMaxSize = false,
+                            onTap = { isFullscreen = true },
+                            onZoomChanged = { isZoomed = it },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
 
-                PhotoMetadataCard(
-                    photo = photo,
-                    viewModel = viewModel,
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(16.dp)
+                    ) {
+                        PhotoMetadataCard(
+                            photo = currentPhoto,
+                            viewModel = viewModel,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+            } else {
+                LazyColumn(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp)
-                )
+                        .fillMaxSize()
+                        .padding(contentPadding),
+                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                ) {
+                    // Full Screen Image Preview (swipeable + zoomable)
+                    item {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(380.dp)
+                                .background(Color.Black)
+                        ) {
+                            PhotoPager(
+                                photos = swipeList,
+                                pagerState = pagerState,
+                                contentScale = ContentScale.Fit,
+                                fillMaxSize = false,
+                                onTap = { isFullscreen = true },
+                                onZoomChanged = { isZoomed = it },
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                    }
+
+                    item {
+                        PhotoMetadataCard(
+                            photo = currentPhoto,
+                            viewModel = viewModel,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp)
+                        )
+                    }
+                }
             }
         }
 
@@ -161,13 +283,154 @@ fun PhotoDetailScreen(
 
         if (showShareDialog) {
             com.fastup.ui.share.ShareModalDialog(
-                title = photo.fileName,
-                targetPhoto = photo,
+                title = currentPhoto.fileName,
+                targetPhoto = currentPhoto,
                 viewModel = viewModel,
                 onDismiss = { showShareDialog = false }
             )
         }
     }
+}
+
+/**
+ * Horizontal pager over [photos] where each page is a zoomable image.
+ * While the image is zoomed in, horizontal paging is disabled so pans work;
+ * pinching back to scale 1.0 re-enables swiping.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun PhotoPager(
+    photos: List<PhotoItem>,
+    pagerState: androidx.compose.foundation.pager.PagerState,
+    contentScale: ContentScale,
+    fillMaxSize: Boolean,
+    onTap: () -> Unit,
+    onZoomChanged: (Boolean) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    // Track zoom state per page (by photo id) so swiping is locked only while
+    // the *current* image is zoomed in.
+    var zoomedPageId by remember { mutableStateOf<String?>(null) }
+
+    HorizontalPager(
+        state = pagerState,
+        modifier = modifier,
+        userScrollEnabled = zoomedPageId == null ||
+            zoomedPageId != photos.getOrNull(pagerState.currentPage)?.id,
+        key = { index -> photos.getOrNull(index)?.id ?: "index_$index" }
+    ) { page ->
+        val pagePhoto = photos.getOrNull(page) ?: return@HorizontalPager
+        ZoomableImage(
+            photo = pagePhoto,
+            contentScale = contentScale,
+            fillMaxSize = fillMaxSize,
+            onTap = onTap,
+            onZoomChanged = { zoomed ->
+                if (zoomed) zoomedPageId = pagePhoto.id
+                else if (zoomedPageId == pagePhoto.id) zoomedPageId = null
+                onZoomChanged(zoomed)
+            }
+        )
+    }
+}
+
+@Composable
+private fun ZoomableImage(
+    photo: PhotoItem,
+    contentScale: ContentScale,
+    fillMaxSize: Boolean,
+    onTap: () -> Unit,
+    onZoomChanged: (Boolean) -> Unit,
+    modifier: Modifier = Modifier
+) {    var scale by remember(photo.id) { mutableFloatStateOf(1f) }
+    var offset by remember(photo.id) { mutableStateOf(Offset.Zero) }
+    var viewportSize by remember { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
+
+    // Largest allowed pan for the current scale: keeps part of the image onscreen.
+    // At scale 1 the image fills its fit bounds, so no pan is allowed at all.
+    fun clampOffset(newScale: Float, rawOffset: Offset): Offset {
+        if (newScale <= 1f || viewportSize == androidx.compose.ui.unit.IntSize.Zero) {
+            return Offset.Zero
+        }
+        val maxX = viewportSize.width * (newScale - 1f) / 2f
+        val maxY = viewportSize.height * (newScale - 1f) / 2f
+        return Offset(
+            rawOffset.x.coerceIn(-maxX, maxX),
+            rawOffset.y.coerceIn(-maxY, maxY)
+        )
+    }
+
+    val imageModifier = modifier
+        .graphicsLayer {
+            scaleX = scale
+            scaleY = scale
+            translationX = offset.x
+            translationY = offset.y
+        }
+        .onSizeChanged { viewportSize = it }
+        .pointerInput(photo.id) {
+            detectTapGestures(
+                onTap = { onTap() },
+                onDoubleTap = {
+                    if (scale > 1f) {
+                        scale = 1f
+                        offset = Offset.Zero
+                        onZoomChanged(false)
+                    } else {
+                        scale = 2.5f
+                        offset = Offset.Zero
+                        onZoomChanged(true)
+                    }
+                }
+            )
+        }
+        .pointerInput(photo.id) {
+            // Custom transform detection that leaves single-finger drags
+            // unconsumed at 1x so the pager can swipe. Only consumes events
+            // while actually pinching or zoomed in.
+            awaitEachGesture {
+                var zoomConsumed = false
+                awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                do {
+                    val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                    val zoomChange = event.calculateZoom()
+                    val panChange = event.calculatePan()
+                    if (zoomChange != 1f || zoomConsumed || scale > 1f) {
+                        // Two-finger pinch or a pan while zoomed: consume & apply
+                        val newScale = (scale * zoomChange).coerceIn(1f, 6f)
+                        val newOffset = if (newScale > 1f) {
+                            clampOffset(newScale, offset + panChange * newScale)
+                        } else {
+                            // Zoomed back out to 1x: snap to the original state
+                            Offset.Zero
+                        }
+                        if (newScale == 1f && scale > 1f) onZoomChanged(false)
+                        else if (newScale > 1f && scale == 1f) onZoomChanged(true)
+                        scale = newScale
+                        offset = newOffset
+                        zoomConsumed = true
+                        event.changes.forEach { it.consume() }
+                    }
+                } while (event.changes.any { it.pressed })
+                // Pinch ended: if it landed back at 1x, fully reset to original state
+                if (scale <= 1f) {
+                    scale = 1f
+                    offset = Offset.Zero
+                    zoomConsumed = false
+                }
+            }
+        }
+
+    AsyncImage(
+        // Always load the best available file so zooming never reveals
+        // low-res pixels: the full JPEG when a RAW+JPEG pair exists,
+        // otherwise the original file. Local files decode fast enough
+        // that the lightweight camera preview isn't needed here.
+        model = photo.jpegFile ?: photo.localFile,
+        contentDescription = photo.fileName,
+        contentScale = contentScale,
+        modifier = Modifier.fillMaxSize().then(imageModifier)
+    )
 }
 
 @Composable

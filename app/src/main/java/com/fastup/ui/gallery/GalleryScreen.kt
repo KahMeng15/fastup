@@ -199,69 +199,8 @@ fun GalleryScreen(
             }
         }
 
-        // Global Uncompleted Uploads Status Strip (visible when pending or failed items exist across any folder)
-        if (uncompletedCount > 0) {
-            Surface(
-                color = if (failedCount > 0) Rose500.copy(alpha = 0.15f) else Color(0xFF1E293B),
-                shape = RoundedCornerShape(8.dp),
-                border = BorderStroke(1.dp, if (failedCount > 0) Rose500.copy(alpha = 0.4f) else Color(0xFF334155)),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 8.dp)
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Icon(
-                            imageVector = if (failedCount > 0) Icons.Default.Warning else Icons.Default.CloudQueue,
-                            contentDescription = null,
-                            tint = if (failedCount > 0) Rose400 else Amber400,
-                            modifier = Modifier.size(14.dp)
-                        )
-                        Text(
-                            text = buildString {
-                                if (failedCount > 0) append("$failedCount failed")
-                                if (failedCount > 0 && pendingCount > 0) append(" • ")
-                                if (pendingCount > 0) append("$pendingCount pending")
-                                if (isUploadPaused) append(" (Paused)")
-                            },
-                            color = if (failedCount > 0) Rose400 else Slate200,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium
-                        )
-                    }
-
-                    TextButton(
-                        onClick = {
-                            val count = viewModel.retryAll(includeCompleted = false)
-                            android.widget.Toast.makeText(
-                                context,
-                                "Retrying $count uploads (including pending)...",
-                                android.widget.Toast.LENGTH_SHORT
-                            ).show()
-                        },
-                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                        modifier = Modifier.height(24.dp)
-                    ) {
-                        Text(
-                            text = "Retry All Now",
-                            color = if (failedCount > 0) Rose400 else Blue400,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                }
-            }
-        }
-
+        // Global Uncompleted Uploads Status Strip: rendered as a full-width card
+        // inside the grid, right after the first folder header (see below).
         if (displayedPhotos.isEmpty()) {
             Box(
                 modifier = Modifier
@@ -316,6 +255,7 @@ fun GalleryScreen(
                     val folderPending = folderPhotos.count { it.status == UploadStatus.PENDING || it.status == UploadStatus.UPLOADING }
                     val folderUncompleted = folderFailed + folderPending
                     val isCurrentActive = folderName.equals(currentSessionId, ignoreCase = true)
+                    val isFirstFolder = folderName == folderGroups.firstOrNull()?.key
 
                     // Folder Header Strip (Spans full width)
                     item(span = { GridItemSpan(columnsCount) }, key = "header_$folderName") {
@@ -444,6 +384,72 @@ fun GalleryScreen(
                         }
                     }
 
+                    // Global upload status card: sits in the grid right after
+                    // the first folder header instead of above the grid.
+                    if (isFirstFolder && uncompletedCount > 0) {
+                        item(span = { GridItemSpan(columnsCount) }, key = "global_status_card") {
+                            Surface(
+                                color = if (failedCount > 0) Rose500.copy(alpha = 0.15f) else Color(0xFF1E293B),
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(1.dp, if (failedCount > 0) Rose500.copy(alpha = 0.4f) else Color(0xFF334155)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 6.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = if (failedCount > 0) Icons.Default.Warning else Icons.Default.CloudQueue,
+                                            contentDescription = null,
+                                            tint = if (failedCount > 0) Rose400 else Amber400,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Text(
+                                            text = buildString {
+                                                if (failedCount > 0) append("$failedCount failed")
+                                                if (failedCount > 0 && pendingCount > 0) append(" • ")
+                                                if (pendingCount > 0) append("$pendingCount pending")
+                                                if (isUploadPaused) append(" (Paused)")
+                                            },
+                                            color = if (failedCount > 0) Rose400 else Slate200,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                    }
+
+                                    TextButton(
+                                        onClick = {
+                                            val count = viewModel.retryAll(includeCompleted = false)
+                                            android.widget.Toast.makeText(
+                                                context,
+                                                "Retrying $count uploads (including pending)...",
+                                                android.widget.Toast.LENGTH_SHORT
+                                            ).show()
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                        modifier = Modifier.height(24.dp)
+                                    ) {
+                                        Text(
+                                            text = "Retry All Now",
+                                            color = if (failedCount > 0) Rose400 else Blue400,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     // Photos in this folder
                     items(folderPhotos, key = { it.id }) { photo ->
                         PhotoGridItem(
@@ -497,7 +503,14 @@ fun PhotoGridItem(
             .clickable(onClick = onClick)
     ) {
         AsyncImage(
-            model = photo.displayFile,
+            model = coil.request.ImageRequest.Builder(LocalContext.current)
+                .data(photo.displayFile)
+                .crossfade(150)
+                // Only decode at thumbnail resolution — a full-size 24MP file
+                // would otherwise be decoded for every composed grid tile.
+                .size(512)
+                .memoryCacheKey("thumb_${photo.id}")
+                .build(),
             contentDescription = photo.fileName,
             contentScale = ContentScale.Crop,
             modifier = Modifier.fillMaxSize()

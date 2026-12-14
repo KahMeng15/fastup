@@ -57,8 +57,14 @@ class MainViewModel : ViewModel() {
     private val _serverAvailableStorage = MutableStateFlow("--")
     val serverAvailableStorage: StateFlow<String> = _serverAvailableStorage.asStateFlow()
 
-    private val _curationViewMode = MutableStateFlow("curated")
+    private val _curationViewMode = MutableStateFlow("all")
     val curationViewMode: StateFlow<String> = _curationViewMode.asStateFlow()
+
+    init {
+        // Restore the persisted gallery view mode (default: all photos)
+        val prefs = FastUpApp.instance.getSharedPreferences("fastup_ui", android.content.Context.MODE_PRIVATE)
+        _curationViewMode.value = prefs.getString("curation_view_mode", "all") ?: "all"
+    }
 
     private val _isSyncingCuration = MutableStateFlow(false)
     val isSyncingCuration: StateFlow<Boolean> = _isSyncingCuration.asStateFlow()
@@ -75,6 +81,9 @@ class MainViewModel : ViewModel() {
 
     fun setCurationViewMode(mode: String) {
         _curationViewMode.value = mode
+        // Persist so the choice survives app restarts
+        FastUpApp.instance.getSharedPreferences("fastup_ui", android.content.Context.MODE_PRIVATE)
+            .edit().putString("curation_view_mode", mode).apply()
     }
 
     fun toggleFavorite(photo: com.fastup.model.PhotoItem): Boolean {

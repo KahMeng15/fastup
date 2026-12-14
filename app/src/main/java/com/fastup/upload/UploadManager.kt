@@ -58,6 +58,39 @@ class UploadManager(private val context: Context) {
         return !isUniqueName && uploadedPrefs.getBoolean(name, false)
     }
 
+    /**
+     * True if this photo (by id, file name, or base name) has EVER been uploaded to the server,
+     * under ANY session/folder scope — not just the current one.
+     *
+     * Upload history is keyed "<session>/<file>", so when the user re-pairs with a new OTP whose
+     * scope/folder differs, photos uploaded under the old pairing would otherwise appear un-uploaded
+     * and be re-uploaded in full. A file already on the server must never be re-uploaded just
+     * because the pairing (OTP + scope) changed.
+     */
+    private fun isPhotoUploadedAnywhere(name: String): Boolean {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return false
+        val keys = uploadedPrefs.all.keys
+        val base = trimmed.substringBeforeLast('.')
+        for (key in keys) {
+            if (key == trimmed || key == base) return true
+            // Scoped keys look like "<session>/<file>"; match on the file part too
+            val slash = key.lastIndexOf('/')
+            if (slash >= 0 && slash + 1 < key.length) {
+                val filePart = key.substring(slash + 1)
+                if (filePart == trimmed || filePart == base) return true
+            }
+        }
+        return false
+    }
+
+    private fun isPhotoUploadedInAnyScope(id: String, fileName: String, rawName: String?, jpegName: String?): Boolean {
+        return isPhotoUploadedAnywhere(id) ||
+                isPhotoUploadedAnywhere(fileName) ||
+                (!rawName.isNullOrBlank() && isPhotoUploadedAnywhere(rawName)) ||
+                (!jpegName.isNullOrBlank() && isPhotoUploadedAnywhere(jpegName))
+    }
+
     private fun migrateLegacyUploadedPrefsIfNeeded() {
         if (!prefs.getBoolean("pref_uploaded_prefs_scoped_v2", false)) {
             prefs.edit().putBoolean("pref_uploaded_prefs_scoped_v2", true).apply()
@@ -515,7 +548,9 @@ class UploadManager(private val context: Context) {
                             val isCompleted = isPhotoUploaded(currentSessionId, photo.id) ||
                                 (photo.rawFile != null && isPhotoUploaded(currentSessionId, photo.rawFile.name)) ||
                                 (photo.jpegFile != null && isPhotoUploaded(currentSessionId, photo.jpegFile.name)) ||
-                                isPhotoUploaded(currentSessionId, photo.fileName)
+                                isPhotoUploaded(currentSessionId, photo.fileName) ||
+                                // Previously uploaded under an older OTP/scope must never re-upload
+                                isPhotoUploadedInAnyScope(photo.id, photo.fileName, photo.rawFile?.name, photo.jpegFile?.name)
 
                             val baseName = photo.fileName.substringBeforeLast(".")
                             val serverCuration = curationByFileName[photo.fileName]
@@ -610,8 +645,12 @@ class UploadManager(private val context: Context) {
 
                 val totalSize = (raw?.length() ?: 0L) + (jpeg?.length() ?: 0L).let { if (raw == null) primaryFile.length() else it }
 
+                // A file already uploaded (under ANY previous session/scope) must not be re-uploaded
+                // after a re-pair with a different OTP/scope; only mark COMPLETED when it was
+                // uploaded in the CURRENT session, otherwise it's still a genuinely pending capture.
                 val isUploaded = isPhotoUploaded(currentSessionId, base) ||
-                        groupFiles.any { isPhotoUploaded(currentSessionId, it.name) }
+                        groupFiles.any { isPhotoUploaded(currentSessionId, it.name) } ||
+                        isPhotoUploadedInAnyScope(base, primaryFile.name, raw?.name, jpeg?.name)
                 val isFav = favoritePrefs.getBoolean(base, false) ||
                         groupFiles.any { favoritePrefs.getBoolean(it.name, false) }
 
@@ -1465,6 +1504,26 @@ class UploadManager(private val context: Context) {
             if (result.folderPath.isNotBlank()) listOf(result.folderPath.trim().trim('/')) else emptyList()
         }
         updateScopes(initialScopes)
+
+        // Reconcile statuses after re-pairing: photos uploaded under the previous OTP/scope are
+        // already on the server and must not be re-enqueued under the new pairing.
+        val reconciledIds = mutableSetOf<String>()
+        _photos.update { list ->
+            list.map { photo ->
+                val wasUploadedBefore = isPhotoUploadedInAnyScope(photo.id, photo.fileName, photo.rawFile?.name, photo.jpegFile?.name)
+                if (wasUploadedBefore && photo.status != UploadStatus.COMPLETED) {
+                    reconciledIds.add(photo.id)
+                    photo.copy(status = UploadStatus.COMPLETED, uploadProgress = 1f, errorMessage = null)
+                } else {
+                    photo
+                }
+            }
+        }
+        if (reconciledIds.isNotEmpty()) {
+            pendingQueue.removeIf { it in reconciledIds }
+            AppLogger.i(TAG, "Re-pair: marked ${reconciledIds.size} previously-uploaded photo(s) as COMPLETED to prevent re-upload")
+        }
+        syncUploadedFilesWithServer()
     }
 
     fun disconnectPhotographer() {

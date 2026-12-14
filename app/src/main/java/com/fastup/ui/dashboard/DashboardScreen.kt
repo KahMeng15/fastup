@@ -81,7 +81,6 @@ fun DashboardScreen(
     val isLiveViewStreaming by viewModel.isLiveViewStreaming.collectAsState()
     val gdriveSync by viewModel.folderGDriveSync.collectAsState()
     val gdriveQuota by viewModel.gdriveStorageQuota.collectAsState()
-    var showShareDialog by remember { mutableStateOf(false) }
 
     // Real-time Phone Battery Tracking
     var phoneBatteryLevel by remember { mutableIntStateOf(100) }
@@ -426,21 +425,6 @@ fun DashboardScreen(
                 fontSize = if (isLandscapeLayout) 17.sp else 20.sp,
                 fontWeight = FontWeight.Bold
             )
-
-            FilledTonalButton(
-                onClick = { showShareDialog = true },
-                shape = RoundedCornerShape(8.dp),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                colors = ButtonDefaults.filledTonalButtonColors(
-                    containerColor = Blue600.copy(alpha = 0.25f),
-                    contentColor = Blue400
-                ),
-                modifier = Modifier.height(28.dp)
-            ) {
-                Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(13.dp))
-                Spacer(modifier = Modifier.width(4.dp))
-                Text("Share Event", fontSize = 11.sp, fontWeight = FontWeight.Bold)
-            }
         }
     }
 
@@ -916,15 +900,6 @@ fun DashboardScreen(
                 DashboardControlsContent(isLandscapeLayout = false, showHeader = false)
             }
         }
-    }
-
-    if (showShareDialog) {
-        com.fastup.ui.share.ShareModalDialog(
-            title = "Folder: ${viewModel.sessionId}",
-            targetPhoto = null,
-            viewModel = viewModel,
-            onDismiss = { showShareDialog = false }
-        )
     }
 }
 
